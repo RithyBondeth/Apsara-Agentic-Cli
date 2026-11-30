@@ -121,3 +121,13 @@ def test_refresh_writes_validated_cache(monkeypatch, tmp_path):
     payload = json.loads(path.read_text(encoding="utf-8"))
     assert payload["models"] == models
     assert payload["source"] == pricing.PRICING_URL
+
+
+def test_promotional_model_price_label_reflects_verification_window(monkeypatch):
+    from apsara_cli.engine.models import DEFAULT_MODEL, model_price_label
+
+    monkeypatch.setattr(pricing, "_promotion_is_current", lambda _verified: True)
+    assert model_price_label(DEFAULT_MODEL) == "$0 promo"
+
+    monkeypatch.setattr(pricing, "_promotion_is_current", lambda _verified: False)
+    assert model_price_label(DEFAULT_MODEL) == "promo expired · provider billed"

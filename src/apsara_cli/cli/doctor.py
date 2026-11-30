@@ -120,10 +120,19 @@ def run_workspace_checks(options, config, args) -> list:
     apply_credentials_to_env()
     active_provider = get_active_provider()
     stored = stored_providers()
+    selected_provider, selected_env_vars, _ = detect_model_credentials(options.model)
+    present_selected_env = [ev for ev in (selected_env_vars or []) if os.environ.get(ev)]
     if active_provider:
         others = [p for p in stored if p != active_provider]
         extra = f" (also stored: {', '.join(others)})" if others else ""
         results.append(DoctorCheckResult("provider", "pass", f"Active provider: {active_provider}{extra}."))
+    elif selected_provider == "ollama" and selected_env_vars is None:
+        results.append(DoctorCheckResult("provider", "pass", "Local Ollama provider selected; no API key required."))
+    elif present_selected_env:
+        results.append(DoctorCheckResult(
+            "provider", "pass",
+            f"Provider '{selected_provider}' configured via environment ({', '.join(present_selected_env)}).",
+        ))
     else:
         results.append(DoctorCheckResult(
             "provider", "warn",
@@ -206,11 +215,23 @@ def run_workspace_checks(options, config, args) -> list:
             else:
                 results.append(DoctorCheckResult("bash-tool", "pass", f"Bash tool is enabled and command '{default_command}' succeeded."))
         else:
-            results.append(DoctorCheckResult(
-                "bash-tool", "warn",
-                "Bash tool is disabled, so the agent cannot run your tests to check its own "
-                "work. Enable it with: --allow-bash --allowed-commands @verify",
-            ))
+            from apsara_cli.engine.verification import detect_verification_commands
+            try:
+                detected_checks = detect_verification_commands(options.workspace_root)
+            except ValueError:
+                detected_checks = []
+            if detected_checks:
+                results.append(DoctorCheckResult(
+                    "bash-tool", "pass",
+                    "Bash tool is disabled by default; verify_project can still run detected project checks. "
+                    "Use --allow-bash --allowed-commands @verify only for custom shell commands.",
+                ))
+            else:
+                results.append(DoctorCheckResult(
+                    "bash-tool", "warn",
+                    "Bash tool is disabled and no project verifier was detected. Configure [verification] in "
+                    ".apsara/config.toml or enable --allow-bash --allowed-commands @verify.",
+                ))
 
     results.extend(check_mcp_servers(options, config))
 

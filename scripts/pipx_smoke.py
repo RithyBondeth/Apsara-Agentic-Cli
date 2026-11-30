@@ -40,7 +40,14 @@ def main() -> int:
         binary_dir.mkdir()
         workspace.mkdir()
         env = os.environ.copy()
+        for key in (
+            "OPENCODE_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
+            "GEMINI_API_KEY", "GROQ_API_KEY", "MISTRAL_API_KEY", "DEEPSEEK_API_KEY",
+        ):
+            env.pop(key, None)
         env.update({
+            "HOME": str(home),
+            "USERPROFILE": str(home),
             "PIPX_HOME": str(home),
             "PIPX_BIN_DIR": str(binary_dir),
             "PIP_DISABLE_PIP_VERSION_CHECK": "1",
