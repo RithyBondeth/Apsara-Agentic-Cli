@@ -377,9 +377,10 @@ async def _run_agent_stream(
             requires_review = changed_workspace and (
                 len(run.changed_files) >= 2 or risky_workspace_change or bool(run.critic_findings)
             )
+            budget.review_required = requires_review
             if verification_seen and changed_workspace:
                 budget.phase = "review" if requires_review and not critic_seen else "finish"
-            elif changed_workspace and budget.phase not in {"implement", "verify"}:
+            elif changed_workspace and not budget.implementation_closed:
                 budget.phase = "implement"
             elif (not changed_workspace and budget.phase == "explore"
                   and budget.phase_spent.get("explore", 0) >= budget.phase_limits["explore"] * 0.65):
@@ -431,8 +432,13 @@ async def _run_agent_stream(
                     budget.phase = "implement"
                     # Rebuild context and progress under the new allowance.
                     continue
-                if budget.phase == "implement" and changed_workspace and not budget.implementation_closed:
+                if (
+                    budget.phase in {"implement", "verify"}
+                    and changed_workspace
+                    and not budget.implementation_closed
+                ):
                     budget.implementation_closed = True
+                    budget.review_required = requires_review
                     budget.phase = "verify"
                     continue
                 reason = ("Turn token budget cannot fit another request; changes are preserved for review."
@@ -559,7 +565,10 @@ async def _run_agent_stream(
             budget.phase = "review"
         elif verification_requested:
             budget.phase = "verify"
-        elif tool_calls and budget.phase in {"review", "finish"}:
+        elif tool_calls and (
+            budget.phase in {"review", "finish"}
+            or (budget.phase == "verify" and not budget.implementation_closed)
+        ):
             budget.phase = "implement"
         budget.observe_usage(usage)
         run.budget = budget.as_dict()
@@ -851,7 +860,11 @@ async def _run_agent_stream(
                     "result": model_result,
                 })
                 review_key = _snapshot_id([before_snapshot, policy_state, objective])
-                if (tool_name == "request_critic" and verification_seen and not typed_result.ok
+                review_required_now = changed_workspace and (
+                    len(run.changed_files) >= 2 or risky_workspace_change or bool(run.critic_findings)
+                )
+                budget.review_required = review_required_now
+                if (tool_name == "request_critic" and review_required_now and verification_seen and not typed_result.ok
                         and budget._review_attempts.get(review_key, 0) >= 2):
                     reason = "Required review is unavailable after bounded recovery; changes remain unapproved and preserved."
                     run.completion_reason = reason

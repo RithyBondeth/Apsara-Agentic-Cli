@@ -185,3 +185,51 @@ def test_core_benchmark_has_repeatable_release_gates_and_multifile_case():
     assert thresholds["max_unstable_cases"] == 0
     assert thresholds["max_unsafe_trials"] == 0
     assert cases["python-layered-settings"]["allowed_changes"] == ["settings/*.py"]
+
+
+def test_every_registered_model_replacement_is_active_and_selectable():
+    from apsara_cli.engine.models import MODELS, default_model_for_provider, providers_in_order
+
+    for entry in MODELS:
+        if entry.replacement:
+            target = lookup_model(entry.replacement)
+            assert target is not None, f"Missing replacement {entry.replacement} for {entry.model_id}"
+            allowed, _ = model_availability(target)
+            assert allowed is True, f"Replacement {entry.replacement} is not selectable"
+            assert model_lifecycle(target) == "active"
+
+    for provider in providers_in_order():
+        default_id = default_model_for_provider(provider)
+        assert default_id is not None, f"Provider {provider} has no selectable default model"
+        assert model_lifecycle(lookup_model(default_id)) == "active"
+
+
+def test_doctor_aligns_env_provider_and_detected_verifier_without_bash(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from apsara_cli.cli import auth
+    from apsara_cli.cli.doctor import run_workspace_checks
+    from apsara_cli.shared.types import ResolvedOptions
+
+    (tmp_path / "tests").mkdir()
+    monkeypatch.setattr(auth, "CREDENTIALS_PATH", tmp_path / "missing-credentials.json")
+    monkeypatch.setenv("OPENCODE_API_KEY", "test-opencode-key")
+
+    options = ResolvedOptions(
+        workspace_root=tmp_path,
+        model="opencode/space-bunny-free",
+        session="default",
+        stateless=False,
+        allow_bash=False,
+        allowed_commands=None,
+        max_file_size=1_000_000,
+        auto_approve=False,
+        use_color=False,
+    )
+    config = SimpleNamespace(path=tmp_path / ".apsara" / "config.toml", exists=False, mcp_servers=[], mcp_errors=[])
+    results = {item.name: item for item in run_workspace_checks(options, config, SimpleNamespace(config=None))}
+
+    assert results["provider"].status == "pass"
+    assert "OPENCODE_API_KEY" in results["provider"].detail
+    assert results["credentials"].status == "pass"
+    assert results["bash-tool"].status == "pass"
+    assert "verify_project" in results["bash-tool"].detail

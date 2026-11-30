@@ -266,3 +266,26 @@ def test_persistent_malformed_tool_call_gives_an_actionable_error():
     assert "int()" not in error["error"], "must not leak the raw parser error"
     assert "tool call" in error["error"]
     assert "stronger model" in error["error"]
+
+
+def test_call_llm_falls_back_when_reasoning_effort_is_unsupported():
+    seen = []
+    response = SimpleNamespace(choices=[SimpleNamespace(message="ok")], usage=None)
+
+    async def fake_acompletion(**kwargs):
+        seen.append(dict(kwargs))
+        if "reasoning_effort" in kwargs:
+            raise RuntimeError("BadRequestError: Unknown parameter: 'reasoning_effort'.")
+        return response
+
+    with patch("apsara_cli.cli.auth.credentials_present_for_model", return_value=True), \
+         patch.object(litellm, "acompletion", fake_acompletion):
+        message, usage = _run(
+            llm.call_llm([{"role": "user", "content": "review"}], with_tools=False, reasoning_effort="low")
+        )
+
+    assert message == "ok"
+    assert usage == {}
+    assert len(seen) == 2
+    assert seen[0]["reasoning_effort"] == "low"
+    assert "reasoning_effort" not in seen[1]

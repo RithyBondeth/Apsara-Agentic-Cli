@@ -108,14 +108,13 @@ async def summarize_messages_with_usage(
 
     try:
         resolved_model, provider_options = resolve_litellm_request(model)
-        response = await asyncio.wait_for(
-            litellm.acompletion(
-                model=resolved_model,
-                messages=summary_messages,
-                max_tokens=completion_limit(model, 300),
-                **provider_options,
-            ),
+        response = await _acompletion_with_optional_reasoning(
+            resolved_model=resolved_model,
+            messages=summary_messages,
+            max_tokens=completion_limit(model, 300),
             timeout=llm_call_timeout(),
+            reasoning_effort="low",
+            **provider_options,
         )
         usage = response.usage.model_dump() if response.usage else {}
         if usage:
@@ -154,9 +153,67 @@ def _is_malformed_tool_call(exc: Exception) -> bool:
     return "tool_use_failed" in text or "failed_generation" in text
 
 
+def _is_unsupported_reasoning_param(exc: Exception) -> bool:
+    """True when a provider rejects the optional reasoning_effort parameter."""
+    if isinstance(exc, getattr(litellm, "UnsupportedParamsError", ())):
+        return True
+    lowered = str(exc).lower()
+    return "reasoning_effort" in lowered and any(
+        hint in lowered
+        for hint in (
+            "unsupported",
+            "unknown",
+            "unrecognized",
+            "extra_forbidden",
+            "not permitted",
+            "not allowed",
+            "invalid",
+        )
+    )
+
+
+async def _acompletion_with_optional_reasoning(
+    *,
+    resolved_model: str,
+    messages: list[dict],
+    max_tokens: int,
+    timeout: float,
+    reasoning_effort: str | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Call litellm.acompletion, dropping reasoning_effort if rejected."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    if reasoning_effort:
+        try:
+            return await asyncio.wait_for(
+                litellm.acompletion(
+                    model=resolved_model,
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    reasoning_effort=reasoning_effort,
+                    **kwargs,
+                ),
+                timeout=max(0.001, deadline - loop.time()),
+            )
+        except Exception as exc:
+            if not _is_unsupported_reasoning_param(exc):
+                raise
+    return await asyncio.wait_for(
+        litellm.acompletion(
+            model=resolved_model,
+            messages=messages,
+            max_tokens=max_tokens,
+            **kwargs,
+        ),
+        timeout=max(0.001, deadline - loop.time()),
+    )
+
+
 async def call_llm(
     messages: list[dict], model: str = DEFAULT_MODEL, *, with_tools: bool = True,
     max_completion_tokens: int = DEFAULT_MAX_COMPLETION_TOKENS,
+    reasoning_effort: str | None = None,
 ) -> tuple[Any, Any]:
     """
     Send the conversation to LLM with configured tools via LiteLLM.
@@ -172,15 +229,14 @@ async def call_llm(
         request_options: dict[str, Any] = {}
         if with_tools:
             request_options.update(tools=get_request_tools(), tool_choice="auto")
-        response = await asyncio.wait_for(
-            litellm.acompletion(
-                model=resolved_model,
-                messages=messages,
-                max_tokens=completion_limit(model, max_completion_tokens),
-                **request_options,
-                **provider_options,
-            ),
+        response = await _acompletion_with_optional_reasoning(
+            resolved_model=resolved_model,
+            messages=messages,
+            max_tokens=completion_limit(model, max_completion_tokens),
             timeout=llm_call_timeout(),
+            reasoning_effort=reasoning_effort,
+            **request_options,
+            **provider_options,
         )
         return response.choices[0].message, response.usage.model_dump() if response.usage else {}
     except asyncio.TimeoutError:
