@@ -668,3 +668,56 @@ def test_unavailable_fresh_review_cannot_keep_an_older_approval(monkeypatch,tmp_
     assert saved['state']=='blocked' and saved['critic_status']=='unavailable'
     assert saved['verification_status']=='passed'
     assert events[-1]['type']=='blocked' and 'not approved' in events[-1]['message']
+
+
+def test_optional_single_file_unavailable_review_still_completes_verified(monkeypatch, tmp_path):
+    from apsara_cli.engine import critic, llm
+    from unittest.mock import AsyncMock
+
+    mocked = AsyncMock(side_effect=[({"content": ""}, {"total_tokens": 20}), ({"content": ""}, {"total_tokens": 30})])
+    monkeypatch.setattr(llm, "call_llm", mocked)
+    monkeypatch.setattr(llm, "estimate_request_tokens", lambda *a, **kw: 100)
+    monkeypatch.setattr(critic, "_read_only_context", lambda *a: "COMPLETE DIFF")
+    actions = [BASE, WRITE, FULL, [("request_critic", {})], None]
+    events, _, _ = _drive(monkeypatch, tmp_path, actions, actual_critic=True)
+    saved = latest_run(tmp_path)
+    assert mocked.await_count == 2
+    assert saved["state"] == "completed_verified"
+    assert saved["critic_status"] == "unavailable"
+    assert events[-1]["type"] == "final_answer"
+
+
+def test_reads_after_targeted_verification_charge_implement_not_verify(monkeypatch, tmp_path):
+    targeted = [("verify_project", {"phase": "targeted"})]
+    read = [("read_file", {"path": "a.py"})]
+    events, _, _ = _drive(monkeypatch, tmp_path, [BASE, WRITE, targeted, read, FULL, None], usage=4000)
+    saved = latest_run(tmp_path)
+    assert saved["state"] == "completed_verified"
+    assert saved["budget"]["phase_spent"]["verify"] == 8000
+    assert saved["budget"]["phase_spent"]["implement"] == 8000
+
+
+def test_closed_single_file_implementation_uses_unneeded_review_for_verification(monkeypatch, tmp_path):
+    targeted = [("verify_project", {"phase": "targeted"})]
+    reads = [[("read_file_lines", {"path": "a.py", "start_line": i, "end_line": i})] for i in range(1, 5)]
+    events, _, _ = _drive(
+        monkeypatch,
+        tmp_path,
+        [BASE, WRITE] + reads + [targeted, targeted, FULL, None],
+        usage=8000,
+        estimate=lambda *a, **kw: 6000,
+    )
+    saved = latest_run(tmp_path)
+    assert saved["budget"]["implementation_closed"] is True
+    assert saved["budget"]["review_required"] is False
+    assert saved["state"] == "completed_verified"
+    assert events[-1]["type"] == "final_answer"
+
+
+def test_critic_strips_reasoning_think_blocks_before_json_verdict():
+    approved = '<think>\nChecking {key: value} edge cases...\n</think>\n{"verdict":"approved","findings":[]}'
+    fenced = '<think>Reasoning</think>\n```json\n{"verdict":"changes_requested","findings":[{"description":"Broken"}]}\n```'
+    ambiguous = '<think>Reasoning</think>\n{"verdict":"approved","findings":[]}\n{"verdict":"changes_requested"}'
+    assert critic_evidence(approved)["verdict"] == "approved"
+    assert critic_evidence(fenced)["verdict"] == "changes_requested"
+    assert critic_evidence(ambiguous)["verdict"] == "unavailable"

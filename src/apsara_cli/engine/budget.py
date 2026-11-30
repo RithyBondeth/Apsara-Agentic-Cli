@@ -32,6 +32,7 @@ class TurnBudget:
     phase_spent: dict[str, int] = field(default_factory=dict)
     review_attempts: int = 0
     implementation_closed: bool = False
+    review_required: bool = True
     _review_attempts: dict[str, int] = field(default_factory=dict, repr=False)
 
     @property
@@ -51,6 +52,21 @@ class TurnBudget:
             # unused funds. Proposed edits/reviews are charged back to their
             # own phases before any tool executes.
             return self.phase_spent.get(phase, 0) + self.remaining_usage
+        if (
+            self.usage_limit >= 32_768
+            and self.implementation_closed
+            and not self.review_required
+            and phase in {"verify", "review"}
+        ):
+            # Edits are closed and no critic review is required for this single-file
+            # change, so verification may use unneeded review funds while keeping
+            # the finishing reserve protected.
+            pool = ("explore", "implement", "verify", "review")
+            return max(
+                0,
+                sum(self.phase_limits[p] for p in pool)
+                - sum(self.phase_spent.get(p, 0) for p in pool if p != phase),
+            )
         if self.usage_limit >= 32_768 and phase in {"explore", "implement", "verify"}:
             work = ("explore", "implement", "verify")
             ceiling = max(0, sum(self.phase_limits[p] for p in work)

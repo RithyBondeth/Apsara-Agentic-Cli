@@ -70,6 +70,16 @@ MODELS: list[ModelEntry] = [
         pricing_source_url="https://opencode.ai/docs/zen/",
     ),
     ModelEntry(
+        model_id="opencode/minimax-m2.7",
+        display_name="MiniMax M2.7 (OpenCode Zen)",
+        provider="opencode",
+        tier="paid",
+        context_window=204_800,
+        env_var="OPENCODE_API_KEY",
+        notes="Paid Zen coding model",
+        aliases=["minimax-m2.7"],
+    ),
+    ModelEntry(
         model_id="opencode/minimax-m2.5",
         display_name="MiniMax M2.5 (OpenCode Zen)",
         provider="opencode",
@@ -175,8 +185,56 @@ MODELS: list[ModelEntry] = [
         notes="OpenAI o3 reasoning model",
         aliases=["o3mini", "o3"],
     ),
+    ModelEntry(
+        model_id="gpt-4.1",
+        display_name="GPT-4.1",
+        provider="openai",
+        tier="paid",
+        context_window=1_047_576,
+        env_var="OPENAI_API_KEY",
+        notes="OpenAI long-context coding model",
+        aliases=["4.1", "gpt4.1"],
+    ),
+    ModelEntry(
+        model_id="o4-mini",
+        display_name="o4-mini",
+        provider="openai",
+        tier="paid",
+        context_window=200_000,
+        env_var="OPENAI_API_KEY",
+        notes="Fast OpenAI reasoning model for coding",
+        aliases=["o4mini", "o4"],
+    ),
 
     # ── Anthropic (paid) ──────────────────────────────────────────────────────
+    ModelEntry(
+        model_id="anthropic/claude-sonnet-4-5",
+        display_name="Claude Sonnet 4.5",
+        provider="anthropic",
+        tier="paid",
+        context_window=200_000,
+        env_var="ANTHROPIC_API_KEY",
+        notes="Anthropic's flagship balanced coding model",
+        aliases=["sonnet-4.5", "claude-4.5"],
+        input_cost_per_million=3.0,
+        output_cost_per_million=15.0,
+        cache_read_cost_per_million=0.30,
+        cache_write_cost_per_million=3.75,
+    ),
+    ModelEntry(
+        model_id="anthropic/claude-haiku-4-5",
+        display_name="Claude Haiku 4.5",
+        provider="anthropic",
+        tier="paid",
+        context_window=200_000,
+        env_var="ANTHROPIC_API_KEY",
+        notes="Fast and affordable Claude 4.5 model",
+        aliases=["haiku-4.5"],
+        input_cost_per_million=1.0,
+        output_cost_per_million=5.0,
+        cache_read_cost_per_million=0.10,
+        cache_write_cost_per_million=1.25,
+    ),
     ModelEntry(
         model_id="anthropic/claude-3-5-sonnet-20241022",
         display_name="Claude 3.5 Sonnet",
@@ -184,13 +242,14 @@ MODELS: list[ModelEntry] = [
         tier="paid",
         context_window=200_000,
         env_var="ANTHROPIC_API_KEY",
-        notes="Anthropic's best balanced model for coding",
+        notes="Anthropic's legacy balanced model for coding",
         aliases=["sonnet", "claude-sonnet", "claude"],
         input_cost_per_million=3.0,
         output_cost_per_million=15.0,
         cache_read_cost_per_million=0.30,
         cache_write_cost_per_million=3.75,
         lifecycle="deprecated",
+        replacement="anthropic/claude-sonnet-4-5",
     ),
     ModelEntry(
         model_id="anthropic/claude-3-5-haiku-20241022",
@@ -199,16 +258,37 @@ MODELS: list[ModelEntry] = [
         tier="paid",
         context_window=200_000,
         env_var="ANTHROPIC_API_KEY",
-        notes="Fast and affordable Claude",
+        notes="Legacy fast Claude",
         aliases=["haiku", "claude-haiku"],
         input_cost_per_million=0.80,
         output_cost_per_million=4.0,
         cache_read_cost_per_million=0.08,
         cache_write_cost_per_million=1.0,
         lifecycle="deprecated",
+        replacement="anthropic/claude-haiku-4-5",
     ),
 
     # ── Google Gemini (free quota + paid) ─────────────────────────────────────
+    ModelEntry(
+        model_id="gemini/gemini-2.5-flash",
+        display_name="Gemini 2.5 Flash",
+        provider="google",
+        tier="free",
+        context_window=1_048_576,
+        env_var="GEMINI_API_KEY",
+        notes="Fast 1M-context Gemini model with free quota",
+        aliases=["gemini-2.5-flash", "flash-2.5"],
+    ),
+    ModelEntry(
+        model_id="gemini/gemini-2.5-pro",
+        display_name="Gemini 2.5 Pro",
+        provider="google",
+        tier="paid",
+        context_window=1_048_576,
+        env_var="GEMINI_API_KEY",
+        notes="Advanced Gemini reasoning and coding model",
+        aliases=["gemini-2.5-pro", "pro-2.5"],
+    ),
     ModelEntry(
         model_id="gemini/gemini-2.0-flash",
         display_name="Gemini 2.0 Flash",
@@ -216,7 +296,7 @@ MODELS: list[ModelEntry] = [
         tier="free",
         context_window=1_000_000,
         env_var="GEMINI_API_KEY",
-        notes="Latest Gemini Flash, 1M context, free quota",
+        notes="Retired Gemini 2.0 Flash",
         aliases=["gemini-flash", "flash", "gemini2"],
         lifecycle="retired",
         shutdown_date="2026-06-01",
@@ -229,13 +309,14 @@ MODELS: list[ModelEntry] = [
         tier="paid",
         context_window=2_000_000,
         env_var="GEMINI_API_KEY",
-        notes="Massive 2M context window, advanced reasoning",
+        notes="Legacy 2M context window model",
         aliases=["gemini-pro", "pro"],
         input_cost_per_million=1.25,
         output_cost_per_million=5.0,
         cache_read_cost_per_million=0.3125,
         cache_write_cost_per_million=1.25,
         lifecycle="deprecated",
+        replacement="gemini/gemini-2.5-pro",
     ),
 
     # ── Mistral (paid but affordable) ─────────────────────────────────────────
@@ -386,6 +467,12 @@ def model_price_label(model: str) -> str:
     if entry.tier == "local":
         return "$0 provider cost"
     if entry.input_cost_per_million == 0 and entry.output_cost_per_million == 0:
+        if entry.promotional_pricing:
+            from apsara_cli.engine.pricing import _promotion_is_current
+
+            if _promotion_is_current(entry.pricing_verified_on):
+                return "$0 promo"
+            return "promo expired · provider billed"
         return "$0"
     if entry.tier == "paid":
         from apsara_cli.engine.pricing import pricing_for_model

@@ -6,9 +6,19 @@ import json
 import re
 
 
+def _strip_reasoning_blocks(text: str) -> str:
+    """Remove leading <think>...</think> blocks emitted by reasoning models."""
+    cleaned = text.strip()
+    while True:
+        updated = re.sub(r"^\s*<think>.*?</think>\s*", "", cleaned, count=1, flags=re.DOTALL | re.IGNORECASE)
+        if updated == cleaned:
+            return cleaned
+        cleaned = updated
+
+
 def _payload(text: str):
     """Accept one JSON object, including a provider's Markdown code fence."""
-    text = text.strip()
+    text = _strip_reasoning_blocks(text)
     fenced = re.fullmatch(r"```(?:json)?\s*\n(.*?)\n?```", text, flags=re.DOTALL | re.IGNORECASE)
     if fenced:
         text = fenced.group(1).strip()
@@ -37,7 +47,7 @@ def verification_evidence(text: str) -> dict:
 
 def critic_evidence(text: str) -> dict:
     # Exact legacy approval remains compatible with recorded tests and plugins.
-    if text.strip() == "APPROVED":
+    if _strip_reasoning_blocks(text) == "APPROVED":
         return {"verdict": "approved", "findings": []}
     try:
         payload = _payload(text)
