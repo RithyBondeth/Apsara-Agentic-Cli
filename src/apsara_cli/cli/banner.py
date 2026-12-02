@@ -1,13 +1,13 @@
-"""
-OpenCode-inspired welcome banner: a centered two-tone pixel-block logo with
-no surrounding box. The rest of the welcome chrome (hint row, tip line,
-path/version footer) is composed by chat.py so it can react to session state.
-"""
+"""Apsara wordmark and welcome banner for text terminals."""
 
+import json
 import os
+import shutil
 import sys
 import textwrap
 import time
+from functools import lru_cache
+from importlib.resources import files
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -15,80 +15,61 @@ if TYPE_CHECKING:
     from apsara_cli.config.cli_config import CliConfig
 
 
-# ── Pixel logo ────────────────────────────────────────────────────────────────
-# 4x5 pixel glyphs; every "X" cell renders as a 2-char "██" block, giving the
-# chunky low-res look of the OpenCode logo.
-
-_PIXELS: dict[str, tuple[str, ...]] = {
-    "A": (".XX.", "X..X", "XXXX", "X..X", "X..X"),
-    "P": ("XXX.", "X..X", "XXX.", "X...", "X..."),
-    "S": (".XXX", "X...", ".XX.", "...X", "XXX."),
-    "R": ("XXX.", "X..X", "XXX.", "X.X.", "X..X"),
-    " ": ("....", "....", "....", "....", "...."),
-}
-
-_LOGO_WORD = "APSARA"
-_LOGO_SPLIT = 3  # "APS" cool half + "ARA" warm half — two-tone, opencode-style
-
-# Per-row gradients: cool blue→green on the left, gold→violet on the right.
-_LOGO_LEFT_COLORS = [
-    "38;2;120;175;255",
-    "38;2;110;198;252",
-    "38;2;120;214;230",
-    "38;2;138;220;195",
-    "38;2;162;220;160",
-]
-_LOGO_RIGHT_COLORS = [
-    "38;2;255;215;90",
-    "38;2;252;176;120",
-    "38;2;245;150;170",
-    "38;2;220;145;235",
-    "38;2;160;160;255",
-]
+_WORDMARK = "APSARA AGENTIC"
 _SUBTITLE_COLOR = "38;2;168;172;205"
+_TRANSPARENT = "------"
+_CELL_WIDTH = 13  # One hexadecimal quadrant mask followed by two RGB colors.
+_QUADRANTS = " ▘▝▀▖▌▞▛▗▚▐▜▄▙▟█"
 
 
-def _render_letters(letters: str, row: int) -> str:
-    return "  ".join(
-        "".join("██" if px == "X" else "  " for px in _PIXELS.get(ch, _PIXELS[" "])[row])
-        for ch in letters
-    )
+@lru_cache(maxsize=3)
+def _welcome_art(scene: str) -> tuple[int, tuple[str, ...]]:
+    asset = files("apsara_cli.shared").joinpath("assets/welcome.json").read_text("utf-8")
+    frame = json.loads(asset)[scene]
+    width = len(frame[0]) // _CELL_WIDTH
+    lines = []
+    for row in frame:
+        cells = []
+        for x in range(0, len(row), _CELL_WIDTH):
+            mask = int(row[x], 16)
+            if not mask:
+                cells.append(" ")
+                continue
+            foreground, background = row[x + 1:x + 7], row[x + 7:x + 13]
+            rgb = ";".join(map(str, bytes.fromhex(foreground)))
+            codes = f"38;2;{rgb}"
+            if background != _TRANSPARENT:
+                rgb = ";".join(map(str, bytes.fromhex(background)))
+                codes += f";48;2;{rgb}"
+            cells.append(f"\x1b[{codes}m{_QUADRANTS[mask]}\x1b[0m")
+        lines.append("".join(cells))
+    return width, tuple(lines)
 
 
-def logo_row_parts() -> list[tuple[str, str]]:
-    """Per-row (dim_half, bright_half) raw text for the pixel logo."""
-    rows: list[tuple[str, str]] = []
-    for row in range(5):
-        dim_half = _render_letters(_LOGO_WORD[:_LOGO_SPLIT], row) + "  "
-        bright_half = _render_letters(_LOGO_WORD[_LOGO_SPLIT:], row)
-        rows.append((dim_half, bright_half))
-    return rows
+def welcome_art(
+    ui: "ConsoleUI", width: int, rows: int, *, angkor: bool = False
+) -> tuple[int, tuple[str, ...]]:
+    """Return the supplied idle sprite with the optional Angkor Wat backdrop."""
+    from apsara_cli.shared.mascot import ascii_required
+
+    if rows < 29 or width < 22 or not ui.mascot.enabled or not ui.use_color or ascii_required():
+        return 0, ()
+    try:
+        _QUADRANTS.encode(sys.stdout.encoding or "utf-8")
+    except UnicodeEncodeError:
+        return 0, ()
+    if angkor and width >= 56:
+        return _welcome_art("angkor" if width >= 68 else "angkor_compact")
+    return _welcome_art("mascot")
 
 
-def logo_width() -> int:
-    dim_half, bright_half = logo_row_parts()[0]
-    return len(dim_half) + len(bright_half)
-
-
-def styled_logo_lines(ui: "ConsoleUI", pad: int = 0) -> list[str]:
-    """The logo with per-row gradient styling, left-padded by ``pad`` spaces."""
-    left = " " * pad
-    return [
-        left
-        + ui.style(cool_half, "1", _LOGO_LEFT_COLORS[row])
-        + ui.style(warm_half, "1", _LOGO_RIGHT_COLORS[row])
-        for row, (cool_half, warm_half) in enumerate(logo_row_parts())
-    ]
-
-
-def small_logo_line(ui: "ConsoleUI") -> str:
-    """Narrow-terminal fallback: letter-spaced two-tone wordmark."""
-    cool_part = " ".join(_LOGO_WORD[:_LOGO_SPLIT])
-    warm_part = " ".join(_LOGO_WORD[_LOGO_SPLIT:])
-    return (
-        ui.style(cool_part + " ", "1", _LOGO_LEFT_COLORS[0])
-        + ui.style(warm_part, "1", _LOGO_RIGHT_COLORS[0])
-    )
+def welcome_logo_lines(ui: "ConsoleUI", width: int, rows: int, *, center: bool = False) -> list[str]:
+    wordmark = _WORDMARK if width >= len(_WORDMARK) else "APSARA"
+    pad = " " * max(0, (width - len(wordmark)) // 2) if center else ""
+    title = pad + ui.style(wordmark, "1")
+    art_width, art = welcome_art(ui, width, rows)
+    art_pad = " " * ((width - art_width) // 2) if center else ""
+    return [*(art_pad + line for line in art), title]
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -134,7 +115,7 @@ def banner_taglines(config: "CliConfig") -> tuple[str, str]:
     """(subtitle, powered-by credit) with the Bondeth-branded defaults."""
     from apsara_cli import __version__
 
-    subtitle = config.ui.welcome_subtitle or "Elegant local coding assistance for your workspace"
+    subtitle = config.ui.welcome_subtitle or "Your local coding agent"
     powered = config.ui.powered_by or f"Powered by Bondeth · v{__version__}"
     return subtitle, powered
 
@@ -147,12 +128,7 @@ def render_welcome_banner(ui: "ConsoleUI", config: "CliConfig") -> list[str]:
     terminal = max(12, min(terminal_width(), 112))
     lines: list[str] = [""]
 
-    if terminal >= logo_width() + 4:
-        pad = max((terminal - logo_width()) // 2, 2)
-        lines.extend(styled_logo_lines(ui, pad))
-    else:
-        plain_len = len(" ".join(_LOGO_WORD))
-        lines.append(" " * max((terminal - plain_len) // 2, 2) + small_logo_line(ui))
+    lines.extend(welcome_logo_lines(ui, terminal, shutil.get_terminal_size().lines, center=True))
 
     wrap_w = max(1, min(68, terminal - 4))
     title = config.ui.welcome_title

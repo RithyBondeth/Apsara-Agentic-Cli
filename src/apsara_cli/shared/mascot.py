@@ -1,4 +1,4 @@
-"""Makor's event-driven personality and renderer for ordinary text terminals."""
+"""Apsara's event-driven mascot renderer for ordinary text terminals."""
 
 import json
 import os
@@ -23,16 +23,6 @@ _OUTCOMES = {
     "cancelled": "cancelled",
 }
 
-# A small, deliberately simplified head: curled trunk, crest, blue eye and tusks.
-# Five columns by four pixels fits beside activity text in two terminal rows.
-_HEAD_PIXELS = (
-    " GG H",
-    "G GGH",
-    " GGBG",
-    "  IGH",
-)
-
-
 def ascii_required() -> bool:
     try:
         "▀▄█·".encode(sys.stdout.encoding or "utf-8")
@@ -43,19 +33,20 @@ def ascii_required() -> bool:
 
 @lru_cache(maxsize=1)
 def artwork() -> dict[str, Any]:
-    return json.loads(files("apsara_cli.shared").joinpath("assets/makor.json").read_text("utf-8"))
+    return json.loads(files("apsara_cli.shared").joinpath("assets/apsara.json").read_text("utf-8"))
 
 
-@lru_cache(maxsize=32)
-def _scaled(width: int) -> tuple[str, ...]:
+@lru_cache(maxsize=128)
+def _scaled(width: int, state: str = "idle") -> tuple[str, ...]:
     asset = artwork()
-    # Two transparent columns and rows leave room for tail sway and a small hop.
+    frame = asset["states"].get(state, asset["pixels"])
+    # Leave a transparent border for motion.
     inner_width = width - 2
     height = max(4, round(asset["height"] * inner_width / asset["width"]))
     rows = [" " * width]
     for y in range(height):
         source_y = min(asset["height"] - 1, int((y + .5) * asset["height"] / height))
-        row = asset["pixels"][source_y]
+        row = frame[source_y]
         rows.append(" " + "".join(row[min(asset["width"] - 1, int(
             (x + .5) * asset["width"] / inner_width
         ))] for x in range(inner_width)) + " ")
@@ -66,28 +57,10 @@ def _scaled(width: int) -> tuple[str, ...]:
 
 
 def _animated_pixels(width: int, state: str, phase: int) -> list[list[str]]:
-    base = _scaled(width)
-    pixels = [list(row) for row in base]
-    height = len(pixels)
-    # Blink and eye pulse preserve the silhouette instead of adding a new face.
-    blink = phase == 15
-    for y, row in enumerate(base):
-        for x, cell in enumerate(row):
-            if cell == "B" and x < width * .36 and y < height * .65:
-                if blink:
-                    pixels[y][x] = "O"
-                elif state == "thinking" and phase % 4 == 2:
-                    pixels[y][x] = "I"
-    if state in {"thinking", "working", "verifying", "speaking"}:
-        delta = (0, -1, 0, 1)[phase % 4]
-        tail = [(x, y, cell) for y, row in enumerate(base) for x, cell in enumerate(row)
-                if x >= width * .76 and y < height * .72 and cell != " "]
-        for x, y, _ in tail:
-            pixels[y][x] = " "
-        for x, y, cell in tail:
-            pixels[max(0, min(height - 1, y + delta))][x] = cell
-    elif state == "success" and phase in {1, 3}:
-        pixels = pixels[1:] + [[" "] * width]
+    pose = {"speaking": "thinking", "retrying": "waiting"}.get(state, state)
+    pixels = [list(row) for row in _scaled(width, pose)]
+    if state in {"thinking", "working", "verifying", "speaking", "success"} and phase % 4 == 1:
+        return pixels[1:] + [[" "] * width]
     return pixels
 
 
@@ -132,28 +105,7 @@ def _render_pixels(pixels: list[list[str]], color: bool, ascii_only: bool) -> tu
     return tuple(lines)
 
 
-@lru_cache(maxsize=128)
-def _head_frame(state: str, phase: int, color: bool, ascii_only: bool) -> tuple[str, ...]:
-    pixels = [list(row) for row in _HEAD_PIXELS]
-    if phase == 15:
-        pixels[2][3] = "H"  # Blink.
-    elif state in {"thinking", "verifying"} and phase % 4 == 2:
-        pixels[2][3] = "I"  # Pulse the eye in a repeating loading rhythm.
-    elif state == "working" and phase % 4 == 2:
-        pixels[2][3], pixels[2][4] = "G", "B"  # Look towards the action text.
-    if state in {"thinking", "verifying"} and phase % 4 in {1, 3}:
-        pixels[0][1 if phase % 4 == 1 else 4] = "I"  # Sweep a small crest highlight.
-    if state == "speaking" and phase % 4 in {1, 3}:
-        pixels[3][2] = "G"  # A small mouth movement as the answer arrives.
-    if not color and not ascii_only and phase != 15:
-        if state in {"thinking", "working", "verifying"} and phase % 4 == 2:
-            pixels[2][3], pixels[2][4] = "G", " "
-        else:
-            pixels[2][3] = " "
-    return _render_pixels(pixels, color, ascii_only)
-
-
-class Makor:
+class ApsaraMascot:
     """Thread-safe state shared by the worker's events and the TUI's paint loop."""
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
@@ -178,7 +130,7 @@ class Makor:
 
     def set_state(self, state: str) -> bool:
         if state not in _LABELS:
-            raise ValueError(f"Unknown Makor state: {state}")
+            raise ValueError(f"Unknown mascot state: {state}")
         with self._lock:
             if self._settled and state not in _TERMINAL_STATES:
                 return False
@@ -218,10 +170,9 @@ class Makor:
             outcome, _OUTCOMES.get(run_state, "success")
         ))
 
-    def label(self, ascii_only: bool = False) -> str:
+    def label(self) -> str:
         with self._lock:
-            label = _LABELS[self.state]
-        return f"Makor {'|' if ascii_only else '·'} {label}"
+            return _LABELS[self.state]
 
     def render(self, width: int = 32, color: bool = True, ascii_only: bool = False) -> tuple[str, ...]:
         width = max(6, min(96, width))
@@ -232,12 +183,6 @@ class Makor:
             if state == "success" and self._clock() - self._since > 2:
                 phase = 0
         return _render(width, state, phase, color, ascii_only)
-
-    def render_head(self, color: bool = True, ascii_only: bool = False) -> tuple[str, ...]:
-        with self._lock:
-            phase = int(max(0, self._clock() - self._since) * 4) % 16 if self.animation else 0
-            state = self.state
-        return _head_frame(state, phase, color, ascii_only)
 
     @staticmethod
     def height(width: int) -> int:

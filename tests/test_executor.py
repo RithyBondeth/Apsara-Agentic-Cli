@@ -64,6 +64,27 @@ def _verification(arguments):
     ]})
 
 
+def test_expired_zen_key_surfaces_the_actual_provider(capsys):
+    from apsara_cli.shared.events import print_event
+    from apsara_cli.shared.ui import ConsoleUI
+
+    fake, _ = _scripted_llm([[{
+        "type": "stream_error",
+        "error": "litellm.AuthenticationError: OpenAIException - This API key has expired.",
+        "auth_error": True,
+    }]])
+    with patch.object(executor, "call_llm_stream", fake):
+        events = _run([{"role": "user", "content": "hi"}])
+    failure = next(event for event in events if event["type"] == "error")
+    assert failure["auth_error"] is True
+
+    print_event(failure, ConsoleUI(use_color=False))
+    output = capsys.readouterr().out
+    assert "API key expired" in output
+    assert "/key set opencode" in output
+    assert "/key set openai" not in output
+
+
 def test_direct_final_answer():
     fake, _ = _scripted_llm([[_final_event("The answer is 42.")]])
     with patch.object(executor, "call_llm_stream", fake):

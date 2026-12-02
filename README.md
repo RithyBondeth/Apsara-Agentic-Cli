@@ -16,14 +16,14 @@
 ## Product preview
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/RithyBondeth/Apsara-Agentic-Cli/main/docs/product-images/hero.png" alt="Apsara Agentic — A local coding agent with your model key and your approval." width="100%">
+  <img src="docs/product-images/hero.png" alt="Apsara Agentic — A local coding agent with your model key and your approval." width="100%">
 </p>
 
 <table>
 <tr>
-  <td width="33%"><img src="https://raw.githubusercontent.com/RithyBondeth/Apsara-Agentic-Cli/main/docs/product-images/feature-01.png" alt="Meet Makor. Stay in the terminal. — A full-screen coding workspace with a transcript, details, and a pixel-art Makara." width="100%"></td>
-  <td width="33%"><img src="https://raw.githubusercontent.com/RithyBondeth/Apsara-Agentic-Cli/main/docs/product-images/feature-02.png" alt="See the diff. Then decide. — File changes are approval-gated and create recoverable checkpoints." width="100%"></td>
-  <td width="33%"><img src="https://raw.githubusercontent.com/RithyBondeth/Apsara-Agentic-Cli/main/docs/product-images/feature-03.png" alt="Verification is part of the job. — The agent detects project checks and requires a passing full check before verified completion." width="100%"></td>
+  <td width="33%"><img src="docs/product-images/feature-01.png" alt="Stay in the terminal. A full-screen coding workspace with a transcript and details sidebar." width="100%"></td>
+  <td width="33%"><img src="docs/product-images/feature-02.png" alt="See the diff. Then decide. — File changes are approval-gated and create recoverable checkpoints." width="100%"></td>
+  <td width="33%"><img src="docs/product-images/feature-03.png" alt="Verification is part of the job. — The agent detects project checks and requires a passing full check before verified completion." width="100%"></td>
 </tr>
 </table>
 
@@ -33,13 +33,13 @@
 
 ## Overview
 
-Apsara Agentic is a terminal coding agent. Its persona is **Makor**, shown as a pixel-art Makara mascot. It reads and edits code in a workspace you choose, runs allowlisted commands, and connects to external tools over the Model Context Protocol (MCP). It uses your own model-provider API key, and there is **no Apsara server in the middle**.
+Apsara Agentic is a terminal coding agent. It reads and edits code in a workspace you choose, runs allowlisted commands, and connects to external tools over the Model Context Protocol (MCP). It uses your own model-provider API key, and there is **no Apsara server in the middle**.
 
 > **Status: Alpha (`0.1.0a2`).** The CLI is usable day to day, but interfaces may still change between releases.
 
 ## Features
 
-- **Full-screen TUI and classic mode** with a welcome screen, Markdown transcript, details sidebar, colored diffs, and an optional animated Makor mascot.
+- **Full-screen TUI and classic mode** with a welcome screen, Markdown transcript, details sidebar, colored diffs, and optional Apsara artwork on the welcome screen.
 - **Workspace-confined file tools.** Reading, searching, symbol lookup, LSP navigation, Git inspection, and exact-match editing, all scoped to the workspace root.
 - **Approval-gated edits.** Every file change shows a diff preview first and creates a recoverable checkpoint (`/undo`, `/undo-turn`, `/checkpoints`).
 - **Verification engine.** Detects Pytest, npm scripts, Go tests, and Cargo tests, then requires a passing full check (plus an independent critic review for multi-file changes) before a turn counts as `completed_verified`.
@@ -142,7 +142,7 @@ Apsara-Agentic-Cli/
 │   ├── cli/          # Entry point, TUI, chat loop, auth, MCP and trust commands
 │   ├── config/       # Config loading, defaults, trust store
 │   ├── engine/       # Agent runtime, tools, LLM routing, verification, checkpoints, skills
-│   └── shared/       # UI helpers, events, types, Makor mascot assets
+│   └── shared/       # UI helpers, events, types, Apsara artwork
 ├── evals/            # Coding evaluation suites and multi-language fixtures
 ├── docs/             # Runtime, code-intelligence, evaluation, and validation docs
 ├── tests/            # Pytest suite
