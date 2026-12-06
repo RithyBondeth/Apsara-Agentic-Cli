@@ -89,7 +89,7 @@ def trust_command(args: Any, config: Any) -> int:
         }
         colour = colours.get(kind, "38;2;120;200;150")
         ui.print_line(
-            f"  {ui.style('◆', colour)} {ui.style(subject, '1', '38;2;220;225;240')}  "
+            f"  {ui.style('●', colour)} {ui.style(subject, '1', '38;2;220;225;240')}  "
             f"{ui.style(kind, colour)}"
         )
         ui.print_line(

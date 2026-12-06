@@ -54,12 +54,16 @@ def pick_model(
             break
 
     def render(hint: str) -> list[str]:
+        from apsara_cli.shared.theme import KHMER_DUSK, fg_ansi
+
+        palette = getattr(ui, "palette", KHMER_DUSK)
+        cursor = ui.style("❯ ", "1", fg_ansi(palette.accent))
         lines = []
         for i, (line_text, model_id) in enumerate(rows):
             if model_id is None:
                 lines.append(f"  {line_text}")
             elif i == selected:
-                lines.append(f"  {ui.style('❯ ', '1', '38;2;120;200;150')}{line_text}")
+                lines.append(f"  {cursor}{line_text}")
             else:
                 lines.append(f"    {line_text}")
         lines.append("")

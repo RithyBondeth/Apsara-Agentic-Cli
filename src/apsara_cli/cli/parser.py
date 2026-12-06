@@ -113,6 +113,12 @@ def _add_shared_options(subparser: argparse.ArgumentParser) -> None:
                            help="Force colored terminal output.")
     subparser.add_argument("--no-color", dest="color", action="store_false",
                            help="Disable colored terminal output.")
+    subparser.add_argument(
+        "--theme",
+        choices=["dark", "light"],
+        default=None,
+        help="UI color theme: dark (Khmer Dusk) or light (Angkor Sandstone).",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -157,6 +163,17 @@ def build_parser() -> argparse.ArgumentParser:
                                help="Also make a real model API call to verify credentials (uses tokens).")
     doctor_parser.add_argument("--no-live", dest="live", action="store_false",
                                help="Skip the live model probe (this is the default).")
+
+    serve_parser = subparsers.add_parser(
+        "serve", help="Run the bidirectional JSON-RPC 2.0 stdio bridge for Apsara Desktop."
+    )
+    _add_shared_options(serve_parser)
+    serve_parser.add_argument(
+        "--stdio",
+        action="store_true",
+        required=True,
+        help="Speak newline-delimited JSON-RPC 2.0 over stdin/stdout.",
+    )
 
     mcp_parser = subparsers.add_parser(
         "mcp", help="List configured MCP servers and check that they connect."
@@ -244,6 +261,9 @@ async def dispatch_command(args: argparse.Namespace, config: object) -> int:
     if args.command == "doctor":
         from apsara_cli.cli.doctor import doctor
         return await doctor(args, config)
+    if args.command == "serve":
+        from apsara_cli.cli.serve import serve_stdio
+        return await serve_stdio(args, config)
     if args.command == "mcp":
         from apsara_cli.cli.mcp_cli import mcp_status
         return await mcp_status(args, config)
