@@ -197,9 +197,9 @@ def print_event(event: dict[str, Any], ui: "ConsoleUI") -> None:
         elif state == "completed_unverified":
             ui.warning("Unverified completion — changes require independent checks.")
         if state == "verifying":
-            ui.update_spinner_action("Makor is verifying")
+            ui.update_spinner_action("Apsara is verifying")
             ui.work_notice_shown = False
-            ui.note_working("Makor is verifying")
+            ui.note_working("Apsara is verifying")
         ui.hide_event("state", f"Run state: {state}", str(event.get("objective", "")))
         return
 
@@ -211,8 +211,8 @@ def print_event(event: dict[str, Any], ui: "ConsoleUI") -> None:
         return
 
     if event_type == "status":
-        message = str(event.get("message", "")).strip() or "Makor is thinking"
-        normalized = "Makor is thinking" if "thinking" in message.lower() else "Makor is working"
+        message = str(event.get("message", "")).strip() or "Apsara is thinking"
+        normalized = "Apsara is thinking" if "thinking" in message.lower() else "Apsara is working"
         ui.note_working(normalized)
         ui.hide_event("status", message, message)
         return
@@ -268,11 +268,11 @@ def print_event(event: dict[str, Any], ui: "ConsoleUI") -> None:
         ui.tool_result_activity(tool_name, success, summary)
 
         # Resume spinner for next step
-        ui.update_spinner_action("Makor is working")
+        ui.update_spinner_action("Apsara is working")
         ui.note_working()
         # Reset work_notice_shown so spinner restarts fresh
         ui.work_notice_shown = False
-        ui.start_spinner("Makor is working")
+        ui.start_spinner("Apsara is working")
 
         ui.hide_event(
             "result",
@@ -308,13 +308,19 @@ def print_event(event: dict[str, Any], ui: "ConsoleUI") -> None:
         ui.last_run_state = "failed"
         error_msg = str(event.get("message", ""))
         if event.get("auth_error"):
-            provider = _error_provider(error_msg)
-            ui.error_panel(
-                "Authentication failed",
-                "Your API key may be missing or invalid.",
-                f"Run /key set {provider or '<provider>'} to update it, "
-                "or `apsara doctor --live` to diagnose.",
-            )
+            from apsara_cli.engine.models import lookup_model, provider_env_var
+
+            model = str(event.get("model") or "")
+            entry = lookup_model(model)
+            provider = entry.provider if entry else model.partition("/")[0] or _error_provider(error_msg)
+            if provider_env_var(provider):
+                tip = f"Run /key set {provider} to replace your key, or /models to switch models."
+            else:
+                tip = "Check your provider credentials, or run /models to switch models."
+            expired = "expired" in error_msg.lower()
+            title = "API key expired" if expired else "Authentication failed"
+            detail = "Create a new API key with your provider." if expired else "Your API key may be missing or invalid."
+            ui.error_panel(title, detail, tip)
         else:
             title, detail = _summarize_error(error_msg)
             ui.error_panel(title, detail, _error_suggestion(error_msg) or "")

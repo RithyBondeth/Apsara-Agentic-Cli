@@ -25,12 +25,47 @@ _ALL_PROVIDERS = _KEY_PROVIDERS + ["ollama"]
 
 _TOP_LEVEL = [
     "/help", "/details", "/clear", "/history", "/tools", "/skills", "/add", "/bug",
-    "/status", "/model", "/models", "/key", "/session", "/save", "/mascot",
+    "/status", "/model", "/models", "/theme", "/key", "/session", "/save", "/mascot",
     "/sessions", "/usage", "/budget", "/diff", "/turns", "/undo-turn", "/checkpoints", "/undo", "/processes", "/logs", "/stop",
     "/report", "/memory", "/exit", "/quit",
 ]
 
+_COMMAND_DESCRIPTIONS: dict[str, str] = {
+    "/help": "Show all slash commands",
+    "/details": "Inspect internal agent steps from last turn",
+    "/clear": "Clear in-memory conversation history",
+    "/history": "Show recent conversation turns",
+    "/tools": "List enabled workspace & MCP tools",
+    "/skills": "Browse or preview installed skills",
+    "/add": "Pin a file into conversation context",
+    "/bug": "Save a privacy-safe diagnostic bundle",
+    "/status": "Context usage, health, and session cost",
+    "/model": "Show or switch the active model",
+    "/models": "Open interactive model picker",
+    "/theme": "Switch Khmer Dusk (dark) / Angkor Sandstone (light)",
+    "/key": "List, add, or remove provider API keys",
+    "/session": "Show active session & workspace info",
+    "/save": "Persist the current session immediately",
+    "/mascot": "Toggle Apsara mascot visibility or motion",
+    "/sessions": "List or clear saved sessions",
+    "/usage": "Token totals by model and saved session",
+    "/budget": "Inspect active turn step/tool/token budgets",
+    "/diff": "Show Git status and workspace changes",
+    "/turns": "List atomic checkpoints by agent turn",
+    "/undo-turn": "Roll back changes from an agent turn",
+    "/checkpoints": "List automatic file snapshots",
+    "/undo": "Restore a file checkpoint snapshot",
+    "/processes": "List running background processes",
+    "/logs": "Inspect output from a background process",
+    "/stop": "Terminate a background process",
+    "/report": "Export the latest run as Markdown",
+    "/memory": "View or add persistent project notes",
+    "/exit": "Quit Apsara CLI",
+    "/quit": "Quit Apsara CLI",
+}
+
 _SUB_COMMANDS: dict[str, list[str]] = {
+    "/theme": ["dark", "light", "toggle"],
     "/mascot": ["on", "off", "still", "animate"],
     "/key": ["list", "set", "remove", *[f"set {p}" for p in _KEY_PROVIDERS], *[f"remove {p}" for p in _KEY_PROVIDERS]],
     "/models": list(_ALL_PROVIDERS),
@@ -39,17 +74,110 @@ _SUB_COMMANDS: dict[str, list[str]] = {
     "/bug": ["--include-content"],
 }
 
+_SKIP_INDEX_DIRS = frozenset({
+    ".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache", "dist", "build", ".next",
+    "target", ".dart_tool", ".apsara", ".apsara-cli",
+})
+
+
+class WorkspaceFileIndex:
+    """Fast cached workspace file list for Desktop-style ``@file`` autocomplete."""
+
+    def __init__(self, workspace_root: Path, max_files: int = 800, ttl_seconds: float = 10.0) -> None:
+        self.workspace_root = workspace_root
+        self.max_files = max_files
+        self.ttl_seconds = ttl_seconds
+        self._files: list[str] = []
+        self._loaded_at: float = 0.0
+
+    def files(self) -> list[str]:
+        import time as _time
+
+        now = _time.monotonic()
+        if self._loaded_at and (now - self._loaded_at) < self.ttl_seconds:
+            return self._files
+        self._loaded_at = now
+        found: list[str] = []
+        try:
+            root = self.workspace_root.resolve()
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = sorted(
+                    d for d in dirnames
+                    if d not in _SKIP_INDEX_DIRS and not d.startswith(".")
+                )
+                for fname in sorted(filenames):
+                    if fname.startswith(".") and fname not in {".env.example", ".gitignore"}:
+                        continue
+                    rel = os.path.relpath(os.path.join(dirpath, fname), root)
+                    found.append(rel.replace(os.sep, "/"))
+                    if len(found) >= self.max_files:
+                        self._files = found
+                        return self._files
+        except OSError:
+            pass
+        self._files = found
+        return self._files
+
+    def search(self, query: str, limit: int = 8) -> list[str]:
+        all_files = self.files()
+        q = query.strip().lower()
+        if not q:
+            return all_files[:limit]
+
+        scored: list[tuple[int, str]] = []
+        for path in all_files:
+            low = path.lower()
+            base = path.rsplit("/", 1)[-1].lower()
+            if base.startswith(q):
+                scored.append((0, path))
+            elif q in base:
+                scored.append((1, path))
+            elif q in low:
+                scored.append((2, path))
+            else:
+                # Subsequence fuzzy match (e.g. "tui" -> "src/apsara_cli/cli/tui.py")
+                it = iter(low)
+                if all(ch in it for ch in q):
+                    scored.append((3, path))
+        scored.sort(key=lambda item: (item[0], len(item[1]), item[1]))
+        return [path for _, path in scored[:limit]]
+
 
 class SlashCompleter(Completer):
-    """Progressive slash-command completer.
+    """Progressive slash-command & Desktop-style ``@file`` workspace completer.
 
-    Typing ``/`` shows only top-level commands.  After a known prefix
-    (e.g. ``/key ``) the sub-commands for that group appear instead.
+    Typing ``/`` shows top-level commands with short descriptions. After a known
+    prefix (e.g. ``/key `` or ``/theme ``) the sub-commands appear instead.
+    Typing ``@`` anywhere on a token boundary opens fuzzy workspace file matches
+    when a ``workspace_root`` is provided.
     """
+
+    def __init__(self, workspace_root: Optional[Path] = None) -> None:
+        self._file_index = (
+            WorkspaceFileIndex(workspace_root) if workspace_root is not None else None
+        )
 
     def get_completions(self, document, complete_event):
         text = document.text_before_cursor
-        # Only complete when the user is typing a slash command.
+
+        # 1. Desktop-style @file fuzzy workspace file mention completion
+        if self._file_index is not None:
+            at_match = _detect_at_token(text)
+            if at_match is not None:
+                start_offset, query = at_match
+                replace_len = len(text) - start_offset
+                for rel_path in self._file_index.search(query, limit=8):
+                    base = rel_path.rsplit("/", 1)[-1]
+                    yield Completion(
+                        f"@{rel_path}",
+                        -replace_len,
+                        display=f"@{base}",
+                        display_meta=rel_path,
+                    )
+                return
+
+        # 2. Slash commands
         if not text.startswith("/"):
             return
 
@@ -58,14 +186,16 @@ class SlashCompleter(Completer):
         # Decide whether to show top-level or sub-commands.
         parts = text.split(None, 1)  # e.g. ["/key", "list"]
         if len(parts) == 1 or (len(parts) == 2 and not text.endswith(" ")):
-            # Still on the first token — show top-level (or sub-commands
-            # that share the prefix, e.g. typing "/ke" matches "/key").
             prefix = parts[0]
             for cmd in _TOP_LEVEL:
                 if cmd.startswith(prefix) and cmd != prefix:
-                    yield Completion(cmd, -len(word), display=cmd)
+                    yield Completion(
+                        cmd,
+                        -len(word),
+                        display=cmd,
+                        display_meta=_COMMAND_DESCRIPTIONS.get(cmd, ""),
+                    )
         else:
-            # After the first token — check if it's a known group.
             parent = parts[0]
             sub_commands = _SUB_COMMANDS.get(parent)
             if sub_commands is None:
@@ -74,6 +204,23 @@ class SlashCompleter(Completer):
             for sub in sub_commands:
                 if sub.startswith(suffix) and sub != suffix:
                     yield Completion(sub, -len(word), display=sub)
+
+
+def _detect_at_token(text: str) -> Optional[tuple[int, str]]:
+    """Return ``(at_index, query)`` when the cursor is inside an ``@file`` token."""
+    if not text:
+        return None
+    i = len(text) - 1
+    while i >= 0:
+        ch = text[i]
+        if ch in {" ", "\n", "\t"}:
+            return None
+        if ch == "@":
+            if i == 0 or text[i - 1] in {" ", "\n", "\t", "("}:
+                return (i, text[i + 1:])
+            return None
+        i -= 1
+    return None
 
 _session: Optional[object] = None
 _input_chrome: dict[str, object] = {"footer": None, "continuation": "  ▌ "}
@@ -94,7 +241,9 @@ def _build_session(workspace_root: Path) -> object:
     history_dir = Path.home() / ".apsara"
     history_dir.mkdir(parents=True, exist_ok=True)
 
-    completer = SlashCompleter()
+    from apsara_cli.shared.theme import KHMER_DUSK, build_inline_style
+
+    completer = SlashCompleter(workspace_root=workspace_root)
 
     kb = KeyBindings()
 
@@ -126,11 +275,7 @@ def _build_session(workspace_root: Path) -> object:
             str(_input_chrome["continuation"])
         ),
         reserve_space_for_menu=0,
-        style=Style.from_dict({
-            "auto-suggestion": "fg:#6f7483",
-            "completion-menu.completion": "bg:#161a24 fg:#c4cee0",
-            "completion-menu.completion.current": "bg:#253451 fg:#ffffff",
-        }),
+        style=build_inline_style(KHMER_DUSK),
     )
     # Keep model/status directly below the composer without reserving the
     # terminal's bottom row. Retain PromptSession's editing, search and menus.

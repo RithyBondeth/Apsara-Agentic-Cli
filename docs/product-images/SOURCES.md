@@ -7,4 +7,6 @@ The artwork uses original project logos and interface captures. Workflow graphic
 
 Repository: https://github.com/RithyBondeth/Apsara-Agentic-Cli
 
-Official local terminal welcome preview with the Makor mascot.
+Official local terminal welcome preview with the Apsara pixel artwork.
+
+The CLI welcome backdrop adapts Ambralina’s CC0 photograph of Angkor Wat and the reflection pond through cropping and a dusk color grade. [Original photograph](https://commons.wikimedia.org/wiki/File:Angkor_wat_2025_reflet.jpg)

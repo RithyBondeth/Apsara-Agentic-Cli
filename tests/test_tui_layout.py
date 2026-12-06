@@ -90,6 +90,18 @@ def test_welcome_paints_blank_regions_over_a_non_black_terminal(monkeypatch, tmp
     args = build_parser().parse_args(["chat", "--workspace", str(tmp_path), "--stateless", "--color"])
     config = load_cli_config(str(tmp_path / "config.toml"), str(tmp_path))
 
+    def check_welcome_layout(has_art):
+        screen = captured["app"].renderer._last_screen
+        viewport = ["".join(cell.char for _, cell in sorted(row.items()))
+                    for _, row in sorted(screen.data_buffer.items())]
+        title_row = next(y for y, row in enumerate(viewport) if "Apsara Agentic" in row)
+        assert any("Describe a coding task" in row for row in viewport)
+        pixels = [y for y, row in enumerate(viewport) if any(glyph in row for glyph in "▀▄█")]
+        assert bool(pixels) == has_art
+        if has_art:
+            prompt_row = next(y for y, row in enumerate(viewport) if "Describe a coding task" in row)
+            assert title_row < min(pixels) <= max(pixels) < prompt_row
+
     async def exercise():
         output = _BackgroundOutput(columns, rows)
         with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
@@ -100,8 +112,10 @@ def test_welcome_paints_blank_regions_over_a_non_black_terminal(monkeypatch, tmp
                         break
                     await asyncio.sleep(.01)
                 assert all(bg != "terminal-profile" for row in output.cells for bg in row)
-                assert output.cells[0][0] == "0a0b10"
-                assert output.cells[rows - 2][columns - 1] == "0a0b10"
+                check_welcome_layout(has_art=columns > 80)
+                assert output.cells[0][0] == "12151e"
+                assert output.cells[rows - 3][columns - 1] == "12151e"
+                assert output.cells[rows - 1][columns - 1] == "0e1119"
                 output.columns, output.rows = ((80, 24) if columns > 80 else (133, 45))
                 captured["app"].invalidate()
                 for _ in range(100):
@@ -110,6 +124,7 @@ def test_welcome_paints_blank_regions_over_a_non_black_terminal(monkeypatch, tmp
                     await asyncio.sleep(.01)
                 assert len(output.cells) == output.rows
                 assert len(output.cells[0]) == output.columns
+                check_welcome_layout(has_art=output.columns > 80)
                 assert all(bg != "terminal-profile" for row in output.cells for bg in row)
             finally:
                 pipe.send_text("\x04")
@@ -174,14 +189,14 @@ def test_composer_keeps_focus_across_submission_sidebar_toggle_and_resize(monkey
             pipe.send_text("\x1b[6~")
             await wait_for(lambda: any("line 79" in r for r in rows()))
             pipe.send_text("\x02")  # Ctrl+B toggles details while preserving the draft.
-            await wait_for(lambda: not any("◍ Context" in r for r in rows()))
+            await wait_for(lambda: not any("CONTEXT" in r for r in rows()))
             assert app.current_buffer.text == "pending draft"
 
             pipe.send_text("\x02")
-            await wait_for(lambda: any("◍ Context" in r for r in rows()))
+            await wait_for(lambda: any("CONTEXT" in r for r in rows()))
             size["columns"] = 80
             app.invalidate()
-            await wait_for(lambda: not any("◍ Context" in r for r in rows()))
+            await wait_for(lambda: not any("CONTEXT" in r for r in rows()))
             assert app.current_buffer.text == "pending draft"
             assert any("OpenCode Zen" in r for r in rows())
             pipe.send_text("\x04")
@@ -224,7 +239,7 @@ def test_tui_color_choice_controls_rendered_output_with_no_color_env(monkeypatch
     asyncio.run(exercise())
 
 
-def test_makor_tracks_live_turn_approval_resize_failure_and_interrupt(monkeypatch, tmp_path):
+def test_mascot_tracks_live_turn_approval_resize_failure_and_interrupt(monkeypatch, tmp_path):
     from apsara_cli.shared.events import print_event
 
     monkeypatch.setenv("TERM", "xterm-256color")
@@ -250,7 +265,7 @@ def test_makor_tracks_live_turn_approval_resize_failure_and_interrupt(monkeypatc
         if instruction == "interrupt":
             captured["interrupt_started"] = True
             await asyncio.Event().wait()
-        print_event({"type": "status", "message": "Makor is thinking"}, ui)
+        print_event({"type": "status", "message": "Apsara is thinking"}, ui)
         await gate(0)
         print_event({"type": "tool_call", "name": "read_file", "arguments": {"path": "demo.py"}}, ui)
         await gate(1)
@@ -284,7 +299,7 @@ def test_makor_tracks_live_turn_approval_resize_failure_and_interrupt(monkeypatc
             if "app" in captured and any(text in row for row in rows()):
                 return
             await asyncio.sleep(.01)
-        raise AssertionError(f"Makor never displayed {text!r}: {rows()}")
+        raise AssertionError(f"The mascot never displayed {text!r}: {rows()}")
 
     async def exercise():
         size = {"rows": 36, "columns": 144}
@@ -293,25 +308,25 @@ def test_makor_tracks_live_turn_approval_resize_failure_and_interrupt(monkeypatc
             task = asyncio.create_task(tui.tui_loop(args, config))
             try:
                 await visible("OpenCode Zen")
-                assert not any("Makor ·" in row for row in rows())
+                assert not any("Mascot ·" in row for row in rows())
                 pipe.send_text("demo\r")
-                await visible("Makor is thinking")
-                activity_row = next(row for row in rows() if "Makor is thinking" in row)
-                assert any(char in activity_row[:9] for char in "▀▄█")
+                await visible("Apsara is thinking")
+                activity_row = next(row for row in rows() if "Apsara is thinking" in row)
+                assert activity_row.lstrip().startswith(("▪", "▫", "*"))
                 assert not any(char in activity_row for char in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
-                assert activity_row.index("Makor is thinking") == 9  # Beside the tiny head in the transcript.
+                assert activity_row.index("Apsara is thinking") == 6
                 app = captured["app"]
                 size["columns"] = 80
                 app.invalidate()
                 for _ in range(200):
-                    if not any("◍ Context" in row for row in rows()):
+                    if not any("CONTEXT" in row for row in rows()):
                         break
                     await asyncio.sleep(.01)
-                await visible("Makor is thinking")
-                assert not any("◍ Context" in row for row in rows())
+                await visible("Apsara is thinking")
+                assert not any("CONTEXT" in row for row in rows())
                 size["columns"] = 144
                 app.invalidate()
-                await visible("◍ Context")
+                await visible("CONTEXT")
                 gates[0].set()
                 await visible('reading "demo.py"')
                 gates[1].set()
@@ -321,17 +336,17 @@ def test_makor_tracks_live_turn_approval_resize_failure_and_interrupt(monkeypatc
                 gates[2].set()
                 await visible("Responding")
                 assert captured["ui"].mascot.state == "speaking"
-                assert len(tui._activity_lines(captured["ui"])) == 2
+                assert len(tui._activity_lines(captured["ui"])) == 1
                 gates[3].set()
                 await visible("Please verify the changes.")
                 assert captured["ui"].mascot.state == "unverified"
                 await visible("enter send")  # Final text can paint before the worker returns.
                 pipe.send_text("/mascot still\r")
-                await visible("Makor is visible · still")
+                await visible("Mascot is visible · still")
                 assert not captured["ui"].mascot.animation
                 pipe.send_text("/mascot off\r")
-                await visible("Makor is hidden")
-                assert not any("Makor ·" in row for row in rows())
+                await visible("Mascot is hidden")
+                assert not any("Mascot ·" in row for row in rows())
                 pipe.send_text("/mascot on\r")
                 for _ in range(200):
                     if captured["ui"].mascot.enabled:
@@ -343,7 +358,7 @@ def test_makor_tracks_live_turn_approval_resize_failure_and_interrupt(monkeypatc
                 await visible("Turn failed: demo failure")
                 assert captured["ui"].mascot.state == "error"
                 pipe.send_text("interrupt\r")
-                await visible("Makor is thinking")
+                await visible("Apsara is thinking")
                 for _ in range(200):
                     if captured.get("interrupt_started"):
                         break

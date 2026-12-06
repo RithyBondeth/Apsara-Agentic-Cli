@@ -28,8 +28,23 @@ try:
 except ImportError:
     msvcrt = None
 
+import re as _re
 from apsara_cli.shared.text import format_rich_text_lines, truncate_text
-from apsara_cli.shared.mascot import Makor, ascii_required
+from apsara_cli.shared.mascot import ApsaraMascot, ascii_required
+from apsara_cli.shared.theme import (
+    ApsaraPalette,
+    KHMER_DUSK,
+    bg_ansi,
+    blend_hex,
+    fg_ansi,
+    normalize_theme_mode,
+    palette_for_mode,
+    pixel_activity_wave,
+    pixel_divider,
+    pixel_led,
+    pygments_style_for_mode,
+    rich_theme_for_mode,
+)
 
 
 # ── Terminal helpers ──────────────────────────────────────────────────────────
@@ -44,57 +59,91 @@ def default_use_color() -> bool:
 
 # ── Theme ─────────────────────────────────────────────────────────────────────
 
+def _spinner_ramp(start_hex: str, mid_hex: str, end_hex: str) -> list[str]:
+    steps = [
+        blend_hex(start_hex, mid_hex, i / 4.0) for i in range(5)
+    ] + [
+        blend_hex(mid_hex, end_hex, i / 4.0) for i in range(1, 5)
+    ] + [mid_hex]
+    return [fg_ansi(c) for c in steps]
+
+
 @dataclass
 class Theme:
-    """Named color roles for the entire CLI.  Override any field to re-theme."""
+    """Named color roles for the entire CLI, grounded in Desktop ApsaraTokens."""
 
-    body: str = "38;2;240;236;231"
-    muted: str = "2;38;2;160;166;178"
-    dim: str = "38;2;140;130;118"
-    heading: str = "1;38;2;250;216;143"
-    accent: str = "1;38;2;96;150;250"
+    palette: ApsaraPalette = KHMER_DUSK
 
-    success: str = "38;2;120;200;150"
-    info_text: str = "38;2;188;218;255"
-    warning_text: str = "38;2;247;223;181"
-    error_text: str = "38;2;255;205;205"
-    blocked_text: str = "38;2;247;200;100"
+    body: str = fg_ansi(KHMER_DUSK.ink)
+    muted: str = f"2;{fg_ansi(KHMER_DUSK.ink_muted)}"
+    dim: str = fg_ansi(KHMER_DUSK.ink_faint)
+    heading: str = f"1;{fg_ansi(KHMER_DUSK.accent)}"
+    accent: str = f"1;{fg_ansi(KHMER_DUSK.accent)}"
 
-    info_bg: str = "48;2;73;127;221"
-    ok_bg: str = "48;2;61;153;117"
-    warn_bg: str = "48;2;239;167;74"
-    error_bg: str = "48;2;191;87;84"
-    status_bg: str = "48;2;242;201;76"
-    blocked_bg: str = "48;2;200;120;40"
-    spinner_bg: str = "48;2;133;92;219"
-    muted_bg: str = "48;2;70;85;115"
+    success: str = fg_ansi(KHMER_DUSK.success)
+    info_text: str = fg_ansi(KHMER_DUSK.ink_secondary)
+    warning_text: str = fg_ansi(KHMER_DUSK.accent_hover)
+    error_text: str = fg_ansi(KHMER_DUSK.danger)
+    blocked_text: str = fg_ansi(KHMER_DUSK.warning)
 
-    assistant_label: str = "2;38;2;133;92;219"
-    user_label: str = "2;38;2;96;150;250"
+    info_bg: str = bg_ansi(KHMER_DUSK.thinking)
+    ok_bg: str = bg_ansi(KHMER_DUSK.success)
+    warn_bg: str = bg_ansi(KHMER_DUSK.warning)
+    error_bg: str = bg_ansi(KHMER_DUSK.danger)
+    status_bg: str = bg_ansi(KHMER_DUSK.accent)
+    blocked_bg: str = bg_ansi(KHMER_DUSK.warning)
+    spinner_bg: str = bg_ansi(KHMER_DUSK.thinking)
+    muted_bg: str = bg_ansi(KHMER_DUSK.border_strong)
 
-    turn_separator: str = "2;38;2;130;125;140"
-    border: str = "38;2;80;100;140"
+    assistant_label: str = f"2;{fg_ansi(KHMER_DUSK.accent)}"
+    user_label: str = f"2;{fg_ansi(KHMER_DUSK.thinking)}"
 
-    palette_thinking: list[str] = field(default_factory=lambda: [
-        "38;2;111;154;255", "38;2;128;168;255", "38;2;144;182;255",
-        "38;2;158;174;248", "38;2;175;154;244", "38;2;197;154;244",
-        "38;2;160;154;255", "38;2;132;182;255", "38;2;122;210;222",
-        "38;2;140;200;220",
-    ])
-    palette_executing: list[str] = field(default_factory=lambda: [
-        "38;2;238;206;124", "38;2;248;216;130", "38;2;255;196;108",
-        "38;2;255;185;100", "38;2;242;201;76",  "38;2;248;210;100",
-        "38;2;255;220;120", "38;2;248;200;90",  "38;2;236;190;80",
-        "38;2;244;206;110",
-    ])
-    palette_writing: list[str] = field(default_factory=lambda: [
-        "38;2;121;210;184", "38;2;130;220;190", "38;2;140;224;180",
-        "38;2;150;216;168", "38;2;166;216;168", "38;2;140;200;140",
-        "38;2;120;210;160", "38;2;110;200;180", "38;2;130;218;186",
-        "38;2;142;222;174",
-    ])
+    turn_separator: str = f"2;{fg_ansi(KHMER_DUSK.border_strong)}"
+    border: str = fg_ansi(KHMER_DUSK.border_strong)
+
+    palette_thinking: list[str] = field(default_factory=lambda: _spinner_ramp(
+        KHMER_DUSK.thinking, KHMER_DUSK.accent, KHMER_DUSK.thinking,
+    ))
+    palette_executing: list[str] = field(default_factory=lambda: _spinner_ramp(
+        KHMER_DUSK.accent, KHMER_DUSK.accent_hover, KHMER_DUSK.warning,
+    ))
+    palette_writing: list[str] = field(default_factory=lambda: _spinner_ramp(
+        KHMER_DUSK.success, KHMER_DUSK.accent, KHMER_DUSK.success,
+    ))
 
     content_width: int = 84
+
+    @classmethod
+    def from_palette(cls, palette: ApsaraPalette, content_width: int = 84) -> "Theme":
+        return cls(
+            palette=palette,
+            body=fg_ansi(palette.ink),
+            muted=f"2;{fg_ansi(palette.ink_muted)}",
+            dim=fg_ansi(palette.ink_faint),
+            heading=f"1;{fg_ansi(palette.accent)}",
+            accent=f"1;{fg_ansi(palette.accent)}",
+            success=fg_ansi(palette.success),
+            info_text=fg_ansi(palette.ink_secondary),
+            warning_text=fg_ansi(palette.warning),
+            error_text=fg_ansi(palette.danger),
+            blocked_text=fg_ansi(palette.warning),
+            info_bg=bg_ansi(palette.thinking),
+            ok_bg=bg_ansi(palette.success),
+            warn_bg=bg_ansi(palette.warning),
+            error_bg=bg_ansi(palette.danger),
+            status_bg=bg_ansi(palette.accent),
+            blocked_bg=bg_ansi(palette.warning),
+            spinner_bg=bg_ansi(palette.thinking),
+            muted_bg=bg_ansi(palette.border_strong),
+            assistant_label=f"2;{fg_ansi(palette.accent)}",
+            user_label=f"2;{fg_ansi(palette.thinking)}",
+            turn_separator=f"2;{fg_ansi(palette.border_strong)}",
+            border=fg_ansi(palette.border_strong),
+            palette_thinking=_spinner_ramp(palette.thinking, palette.accent, palette.thinking),
+            palette_executing=_spinner_ramp(palette.accent, palette.accent_hover, palette.warning),
+            palette_writing=_spinner_ramp(palette.success, palette.accent, palette.success),
+            content_width=content_width,
+        )
 
     def spinner_palette(self, message: str) -> list[str]:
         m = message.lower()
@@ -107,11 +156,48 @@ class Theme:
 
 DEFAULT_THEME = Theme()
 
-# Shared dark surface used by transcript cards and the full-screen TUI's
-# composer/sidebar. Keeping both representations here prevents the three
-# boxed surfaces from drifting apart again.
-PANEL_BACKGROUND_HEX = "#191d2b"
-PANEL_BACKGROUND_ANSI = "48;2;25;29;43"
+# Shared default dark surface used by transcript cards and the TUI's composer
+# (Desktop ApsaraTokens.dark.bg000 / card).
+PANEL_BACKGROUND_HEX = KHMER_DUSK.card
+PANEL_BACKGROUND_ANSI = bg_ansi(KHMER_DUSK.card)
+
+
+_PROMPT_TOKEN_RE = _re.compile(r"(^|[\s(])(@[\w./\-]+|/[a-z][a-z0-9\-_]*)")
+
+
+def highlight_prompt_tokens(
+    text: str,
+    palette: ApsaraPalette,
+    *,
+    use_color: bool = True,
+    base_fg: Optional[str] = None,
+    bg_code: str = "",
+) -> str:
+    """Highlight ``@file`` mentions (Azure) and ``/commands`` (Gold) like Desktop."""
+    if not use_color:
+        return text
+    base_code = base_fg or fg_ansi(palette.ink)
+    bg_part = f";{bg_code}" if bg_code else ""
+    parts: list[str] = []
+    cursor = 0
+    for match in _PROMPT_TOKEN_RE.finditer(text):
+        prefix = match.group(1) or ""
+        token = match.group(2) or ""
+        start = match.start() + len(prefix)
+        if start > cursor:
+            parts.append(f"\033[{base_code}{bg_part}m{text[cursor:start]}\033[0m")
+        is_slash = token.startswith("/")
+        tok_fg = fg_ansi(palette.accent if is_slash else palette.thinking)
+        tok_bg_hex = blend_hex(
+            palette.accent if is_slash else palette.thinking,
+            palette.user_bubble,
+            0.16 if palette.mode == "dark" else 0.14,
+        )
+        parts.append(f"\033[1;{tok_fg};{bg_ansi(tok_bg_hex)}m{token}\033[0m")
+        cursor = match.end()
+    if cursor < len(text):
+        parts.append(f"\033[{base_code}{bg_part}m{text[cursor:]}\033[0m")
+    return "".join(parts) if parts else f"\033[{base_code}{bg_part}m{text}\033[0m"
 
 
 # Blanket approval is intentionally allowlisted to reversible workspace
@@ -137,9 +223,10 @@ def action_allows_blanket_approval(action: str) -> bool:
 
 _BRAILLE = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 
-# OpenCode-style accents shared across the renderer.
-_THOUGHT = "38;2;240;170;90"     # orange "+ Thought:" marker / Tip dot
-_BRIGHT = "38;2;225;230;242"     # near-white emphasis text
+# Default Desktop-aligned accent shortcuts (Khmer Dusk dark defaults; ConsoleUI
+# methods read live from ``self.palette`` so Light/Dark switches apply everywhere).
+_THOUGHT = fg_ansi(KHMER_DUSK.thinking)
+_BRIGHT = fg_ansi(KHMER_DUSK.ink)
 
 
 def _fmt_elapsed(seconds: float) -> str:
@@ -300,7 +387,7 @@ class ConsoleUI:
         self.approve_all = auto_approve
         self.typing_delay = typing_delay if sys.stdout.isatty() and not os.environ.get("CI") else 0.0
         self.theme = theme or DEFAULT_THEME
-        self.mascot = Makor()
+        self.mascot = ApsaraMascot()
 
         self.hidden_events: list[Any] = []
         self.latest_hidden_events: list[Any] = []
@@ -336,7 +423,7 @@ class ConsoleUI:
         self._run_budget: dict[str, Any] = {}
         self._budget_warning_shown = False
 
-        self.spinner_message = "Makor is working"
+        self.spinner_message = "Apsara is working"
         self.spinner_stop_event = threading.Event()
         self.spinner_thread: Optional[threading.Thread] = None
         self.spinner_lock = threading.Lock()
@@ -348,6 +435,34 @@ class ConsoleUI:
 
     def _mascot_changed(self) -> None:
         """TUI subclasses repaint without writing into the transcript."""
+
+    def _theme_changed(self) -> None:
+        """TUI subclasses refresh styles and cached cards when theme flips."""
+
+    @property
+    def palette(self) -> ApsaraPalette:
+        return getattr(self.theme, "palette", KHMER_DUSK)
+
+    def set_theme_mode(self, mode: str, *, config_theme: Any = None) -> ApsaraPalette:
+        """Switch live between Khmer Dusk (dark) and Angkor Sandstone (light)."""
+        canonical = normalize_theme_mode(mode)
+        new_palette = palette_for_mode(canonical)
+        new_theme = Theme.from_palette(new_palette, content_width=self.theme.content_width)
+        if config_theme is not None:
+            config_theme.apply_to(new_theme)
+        self.theme = new_theme
+        self._theme_changed()
+        return new_palette
+
+    def toggle_theme_mode(self, *, config_theme: Any = None) -> ApsaraPalette:
+        target = "light" if self.palette.mode == "dark" else "dark"
+        return self.set_theme_mode(target, config_theme=config_theme)
+
+    def fg(self, hex_color: str) -> str:
+        return fg_ansi(hex_color)
+
+    def bg(self, hex_color: str) -> str:
+        return bg_ansi(hex_color)
 
     def set_mascot_state(self, state: str) -> None:
         if self.mascot.set_state(state):
@@ -465,11 +580,13 @@ class ConsoleUI:
         width: Optional[int] = None,
         timestamp: Optional[str] = None,
     ) -> list[str]:
-        """Format a Markdown response in the original filled answer card."""
+        """Format a Markdown response in a Desktop-aligned editorial card."""
         from rich.console import Console
         from rich.markdown import Markdown
         from rich.text import Text
 
+        p = self.palette
+        card_bg_ansi = bg_ansi(p.card)
         panel_width = max(4, width or self.content_width())
         card_width = max(2, panel_width - 2)
         body_width = max(1, card_width - 1)
@@ -480,6 +597,7 @@ class ConsoleUI:
             file=rendered,
             force_terminal=self.use_color,
             color_system="truecolor" if self.use_color else None,
+            theme=rich_theme_for_mode(p.mode),
             width=render_width,
             # Rich 15 ignores an explicit width on a dumb terminal unless a
             # height is also supplied. Pin both so cards never spill into the
@@ -488,10 +606,10 @@ class ConsoleUI:
             legacy_windows=False,
         )
         body = text.strip() or "_No response content._"
-        console.print(Markdown(body, code_theme="monokai"))
+        console.print(Markdown(body, code_theme=pygments_style_for_mode(p.mode)))
 
-        rail = self.style("▌", "1", "38;2;104;205;220")
-        foreground = "38;2;225;230;242"
+        rail = self.style("▌", fg_ansi(p.accent), bg_ansi(p.accent))
+        foreground = fg_ansi(p.ink)
         # Terminal cells cannot use a smaller font, so keep card metadata
         # compact and faint instead of letting it compete with the message.
         timestamp = timestamp or datetime.now().strftime("%I:%M").lstrip("0")
@@ -501,12 +619,12 @@ class ConsoleUI:
             content += " " * max(render_width - visual_width, 0)
             if self.use_color:
                 content = content.replace(
-                    "\033[0m", f"\033[0m\033[{PANEL_BACKGROUND_ANSI}m"
+                    "\033[0m", f"\033[0m\033[{foreground};{card_bg_ansi}m"
                 )
             gutter = " " * horizontal_padding
             return (
                 f"  {rail}"
-                f"{self.style(gutter + content + gutter, foreground, PANEL_BACKGROUND_ANSI)}"
+                f"{self.style(gutter + content + gutter, foreground, card_bg_ansi)}"
             )
 
         lines = [card_line(" " * render_width)]
@@ -515,8 +633,8 @@ class ConsoleUI:
         lines.append(card_line(" " * render_width))
         footer = f"apsara  {timestamp}"[:render_width].ljust(render_width)
         if self.use_color:
-            footer = self.style(footer, "2", "38;2;112;116;126").replace(
-                "\033[0m", f"\033[0m\033[{PANEL_BACKGROUND_ANSI}m"
+            footer = self.style(footer, "2", fg_ansi(p.ink_faint)).replace(
+                "\033[0m", f"\033[0m\033[{card_bg_ansi}m"
             )
         lines.extend([card_line(footer), card_line(" " * render_width)])
         return lines
@@ -527,25 +645,24 @@ class ConsoleUI:
             self.print_line(line)
 
     def render_rich_text(self, text: str, typing_delay: float = 0.0) -> None:
-        import re as _re
-        _ansi_re = _re.compile(r"\x1b\[[0-9;]*m")
-
-        def _visual_len(s: str) -> int:
-            return len(_ansi_re.sub("", s))
-
         def _highlight_code(src: str, lang: str) -> list[str]:
             if not lang or not self.use_color:
                 return src.splitlines()
             try:
                 from pygments import highlight
                 from pygments.lexers import get_lexer_by_name
-                from pygments.formatters import Terminal256Formatter
+                from pygments.formatters import TerminalTrueColorFormatter
                 lexer = get_lexer_by_name(lang, stripall=False)
-                formatted = highlight(src, lexer, Terminal256Formatter(style="monokai"))
+                formatted = highlight(
+                    src,
+                    lexer,
+                    TerminalTrueColorFormatter(style=pygments_style_for_mode(self.palette.mode)),
+                )
                 return formatted.rstrip("\n").splitlines()
             except Exception:
                 return src.splitlines()
 
+        p = self.palette
         width = self.content_width()
         lines = format_rich_text_lines(text, width)
         in_code_block = False
@@ -553,15 +670,13 @@ class ConsoleUI:
         current_lang = ""
 
         def flush_code(lines_buf: list[str], lang: str) -> None:
-            # OpenCode-style flat block: a dim left bar, no surrounding box.
             if not lines_buf:
                 return
             highlighted = _highlight_code("\n".join(lines_buf), lang)
-            bc = self.theme.border
-            bar = self.style("│", bc)
-            self.print_line(f"  {bar} {self.dim(lang)}" if lang else f"  {bar}")
+            bar = self.style("▌", fg_ansi(p.border_strong), bg_ansi(p.border_strong))
+            self.print_line(f"  {bar} {self.style(lang, fg_ansi(p.accent))}" if lang else f"  {bar}")
             for cl in highlighted:
-                fallback = self.style(cl, "38;2;173;203;255") if not lang else cl
+                fallback = self.style(cl, fg_ansi(p.ink_secondary)) if not lang else cl
                 print(f"  {bar} {fallback}")
 
         for item in lines:
@@ -587,7 +702,7 @@ class ConsoleUI:
                 self.print_line()
                 self.print_line(f"  {self.style(line, self.theme.heading)}")
             elif line_type == "list":
-                self._print_typed("  ", line, "38;2;220;226;240", typing_delay * 0.5)
+                self._print_typed("  ", line, fg_ansi(p.ink_secondary), typing_delay * 0.5)
             else:
                 self._print_typed("  ", line, self.theme.body, typing_delay)
 
@@ -595,36 +710,42 @@ class ConsoleUI:
             flush_code(code_lines, current_lang)
 
     def render_diff_text(self, diff_text: str) -> None:
+        p = self.palette
         for raw_line in diff_text.splitlines() or [""]:
             if raw_line.startswith(("---", "+++")):
-                self.print_line(f"  {self.style(raw_line, '38;2;140;191;255')}")
+                self.print_line(f"  {self.style(raw_line, '1', fg_ansi(p.accent))}")
             elif raw_line.startswith("@@"):
-                self.print_line(f"  {self.style(raw_line, '38;2;250;216;143')}")
+                self.print_line(f"  {self.style(raw_line, fg_ansi(p.diff_hunk))}")
             elif raw_line.startswith("+") and not raw_line.startswith("+++"):
-                self.print_line(f"  {self.style(raw_line, '38;2;152;224;171')}")
+                self.print_line(
+                    f"  {self.style(raw_line, fg_ansi(p.diff_add_fg), bg_ansi(p.diff_add_bg))}"
+                )
             elif raw_line.startswith("-") and not raw_line.startswith("---"):
-                self.print_line(f"  {self.style(raw_line, '38;2;255;168;168')}")
+                self.print_line(
+                    f"  {self.style(raw_line, fg_ansi(p.diff_del_fg), bg_ansi(p.diff_del_bg))}"
+                )
             elif raw_line.startswith("... ["):
                 self.print_line(f"  {self.muted(raw_line)}")
             else:
-                self.print_line(f"  {self.style(raw_line, '38;2;220;225;235')}")
+                self.print_line(f"  {self.style(raw_line, fg_ansi(p.ink_secondary))}")
 
     def render_side_by_side_diff(self, old_text: str, new_text: str) -> None:
         import difflib
+        p = self.palette
         width = self.content_width()
-        half_w = (width // 2) - 4
+        half_w = max(12, (width // 2) - 4)
 
         old_lines = old_text.splitlines()
         new_lines = new_text.splitlines()
 
         sm = difflib.SequenceMatcher(None, old_lines, new_lines)
 
-        bc = self.theme.border
-        header_old = self.badge("original", "15", "48;2;120;100;90")
-        header_new = self.badge("proposed", "15", "48;2;100;150;110")
+        bc = fg_ansi(p.border_strong)
+        header_old = self.badge("original", fg_ansi(p.diff_del_fg), bg_ansi(p.diff_del_bg))
+        header_new = self.badge("proposed", fg_ansi(p.diff_add_fg), bg_ansi(p.diff_add_bg))
 
         sep = self.style(" │ ", bc)
-        self.print_line(f"  {header_old}{' ' * (half_w - 6)}{sep}{header_new}")
+        self.print_line(f"  {header_old}{' ' * max(1, half_w - 10)}{sep}{header_new}")
         self.print_line(f"  {self.style('─' * half_w + '─┼─' + '─' * half_w, bc)}")
 
         for tag, i1, i2, j1, j2 in sm.get_opcodes():
@@ -641,16 +762,22 @@ class ConsoleUI:
                     left_val = old_lines[left_idx] if left_idx < i2 else ""
                     right_val = new_lines[right_idx] if right_idx < j2 else ""
 
-                    left_styled = self.style(left_val[:half_w].ljust(half_w), "38;2;255;168;168") if left_val else " " * half_w
-                    right_styled = self.style(right_val[:half_w].ljust(half_w), "38;2;152;224;171") if right_val else " " * half_w
+                    left_styled = (
+                        self.style(left_val[:half_w].ljust(half_w), fg_ansi(p.diff_del_fg), bg_ansi(p.diff_del_bg))
+                        if left_val else " " * half_w
+                    )
+                    right_styled = (
+                        self.style(right_val[:half_w].ljust(half_w), fg_ansi(p.diff_add_fg), bg_ansi(p.diff_add_bg))
+                        if right_val else " " * half_w
+                    )
                     print(f"  {left_styled}{sep}{right_styled}")
             elif tag == 'delete':
                 for i in range(i1, i2):
-                    left = self.style(old_lines[i][:half_w].ljust(half_w), "38;2;255;168;168")
+                    left = self.style(old_lines[i][:half_w].ljust(half_w), fg_ansi(p.diff_del_fg), bg_ansi(p.diff_del_bg))
                     print(f"  {left}{sep}{' ' * half_w}")
             elif tag == 'insert':
                 for j in range(j1, j2):
-                    right = self.style(new_lines[j][:half_w].ljust(half_w), "38;2;152;224;171")
+                    right = self.style(new_lines[j][:half_w].ljust(half_w), fg_ansi(p.diff_add_fg), bg_ansi(p.diff_add_bg))
                     print(f"  {' ' * half_w}{sep}{right}")
 
         self.print_line(f"  {self.style('─' * half_w + '─┴─' + '─' * half_w, bc)}")
@@ -664,7 +791,7 @@ class ConsoleUI:
         """A highlight window sweeping across ``text`` in the palette's hue."""
         if not self.use_color:
             return text
-        base = "38;2;150;155;170"
+        base = fg_ansi(self.palette.ink_muted)
         window = 5
         span = len(text) + window * 2
         pos = frame_idx % span
@@ -680,6 +807,7 @@ class ConsoleUI:
         """One frame of the thinking animation: colored spinner + shimmering
         message + pulsing dots + elapsed. Shared by the classic REPL (which
         \\r-redraws it) and the TUI (which paints it into the chat pane)."""
+        p = self.palette
         palette = self.theme.spinner_palette(self.spinner_message)
         frame = _BRAILLE[frame_idx % len(_BRAILLE)]
         color = palette[frame_idx % len(palette)]
@@ -687,13 +815,13 @@ class ConsoleUI:
 
         msg = self._shimmer(self.spinner_message, frame_idx, bright=color)
         dots = "·" * (1 + (frame_idx // 4) % 3)
-        dots_styled = self.style(dots.ljust(3), "38;2;150;140;130")
+        dots_styled = self.style(dots.ljust(3), fg_ansi(p.ink_faint))
 
         elapsed_str = ""
         if self._spinner_start_time:
             elapsed = time.monotonic() - self._spinner_start_time
             if elapsed >= 2:
-                elapsed_str = self.style(f" {elapsed:.0f}s", "38;2;130;125;140")
+                elapsed_str = self.style(f" {elapsed:.0f}s", fg_ansi(p.ink_faint))
 
         return f"{spin} {msg} {dots_styled}{elapsed_str}"
 
@@ -711,31 +839,56 @@ class ConsoleUI:
                 break
 
     def compose_activity_lines(self, frame_idx: int = 0) -> list[str]:
-        """Place the compact head directly beside the current activity text."""
+        """Show a Desktop-aligned single status line with a 3-pixel activity wave."""
         if not self.mascot.enabled:
             return [f"  {self.compose_spinner_line(frame_idx)}"]
         from rich.text import Text
 
-        head = self.mascot.render_head(color=self.use_color, ascii_only=ascii_required())
+        p = self.palette
         message = self.spinner_message
         if self.mascot.state in {"waiting", "retrying", "verifying", "speaking"}:
-            message = self.mascot.label(ascii_only=True).split(" | ", 1)[1]
+            message = self.mascot.label()
         elapsed = time.monotonic() - self._spinner_start_time if self._spinner_start_time else 0
-        text = Text(message, style="rgb(190,195,210)" if self.use_color else None)
+        plain_terminal = ascii_required()
+        max_msg_w = max(1, self.content_width() - 9)
+        text = Text(message)
         if elapsed >= 2 and self.mascot.state not in {"waiting", "retrying"}:
-            text.append(f" {elapsed:.0f}s", style="rgb(130,125,140)" if self.use_color else None)
-        text.truncate(max(1, self.content_width() - 11), overflow="ellipsis")
-        if ascii_required():
-            text = Text(text.plain.replace("…", "."))
-        # Text aligns with the face on the lower of the two small icon rows.
-        label = self.style(text.plain, "38;2;190;195;210")
-        return ["  " + line + ("  " + label if index == 1 else "")
-                for index, line in enumerate(head)]
+            text.append(f" {elapsed:.0f}s")
+        text.truncate(max_msg_w, overflow="ellipsis")
+        msg_str = text.plain.replace("…", ".") if plain_terminal else text.plain
+
+        active = self.mascot.state not in {"waiting", "retrying"}
+        state_hex = {
+            "thinking": p.thinking,
+            "verifying": p.thinking,
+            "speaking": p.thinking,
+            "working": p.accent,
+            "waiting": p.warning,
+            "retrying": p.warning,
+            "success": p.success,
+            "error": p.danger,
+        }.get(self.mascot.state, p.accent)
+        wave = pixel_activity_wave(
+            frame_idx,
+            state_hex,
+            p.canvas,
+            use_color=self.use_color,
+            ascii_only=plain_terminal,
+            animate=active and self.mascot.animation,
+        )
+        return [f"  {wave} {self.style(msg_str, fg_ansi(p.ink_secondary))}"]
 
     def start_spinner(self, message: str) -> None:
         self.spinner_message = message
         if not self.spinner_enabled():
-            self.print_notice("work", f"{message}...", "17", "48;2;242;201;76", "38;2;236;220;184")
+            p = self.palette
+            self.print_notice(
+                "work",
+                f"{message}...",
+                fg_ansi(p.accent_ink),
+                bg_ansi(p.accent),
+                fg_ansi(p.ink_secondary),
+            )
             return
         if self.spinner_thread and self.spinner_thread.is_alive():
             return
@@ -764,7 +917,7 @@ class ConsoleUI:
         with self.spinner_lock:
             self.spinner_message = action
 
-    def note_working(self, message: str = "Makor is working") -> None:
+    def note_working(self, message: str = "Apsara is working") -> None:
         if self.work_notice_shown:
             return
         self.start_spinner(message)
@@ -779,80 +932,83 @@ class ConsoleUI:
 
     def print_rule(self, text: str = "") -> None:
         w = min(terminal_width(), 88)
+        p = self.palette
         if text:
             side = max((w - len(text) - 6) // 2, 2)
-            line = "─" * side + f"  {text}  " + "─" * side
+            left = pixel_divider(side, p, bg_hex=p.canvas, use_color=self.use_color, ascii_only=ascii_required())
+            right = pixel_divider(side, p, bg_hex=p.canvas, use_color=self.use_color, ascii_only=ascii_required())
+            print(f"  {left}  {self.style(text, fg_ansi(p.ink_muted))}  {right}")
         else:
-            line = "─" * (w - 4)
-        print(f"  {self.style(line, self.theme.turn_separator)}")
+            rule = pixel_divider(max(4, w - 4), p, bg_hex=p.canvas, use_color=self.use_color, ascii_only=ascii_required())
+            print(f"  {rule}")
 
     # ── Notification methods ──────────────────────────────────────────────────
 
     _NOTICE_ICONS = {
-        "info": "●", "status": "●", "work": "●", "tip": "●",
-        "ok": "✓", "warn": "▲", "error": "✗", "blocked": "■",
-        "diff": "●", "editor": "●", "get started": "●",
+        "info": "•", "status": "•", "work": "•", "tip": "•",
+        "ok": "✓", "warn": "!", "error": "✗", "blocked": "■",
+        "diff": "•", "editor": "•", "get started": "•",
     }
     # Routine notices show just the icon; only attention-worthy ones keep a label.
     _NOTICE_LABELS = {"tip": "Tip", "warn": "Warning", "error": "Error", "blocked": "Blocked"}
 
     def print_notice(self, label: str, text: str, fg_code: str, bg_code: str, body_color: str) -> None:
-        # OpenCode-style minimal notice: colored dot + optional bold label +
-        # body, no background badge. The badge bg color becomes the icon color.
         key = label.lower()
         icon_color = bg_code.replace("48;", "38;", 1) if bg_code.startswith("48;") else bg_code
-        icon = self.style(self._NOTICE_ICONS.get(key, "●"), "1", icon_color)
+        icon_glyph = self._NOTICE_ICONS.get(key, "•")
+        if ascii_required():
+            icon_glyph = {"✓": "+", "✗": "x", "!": "!", "■": "#"}.get(icon_glyph, "*")
+        icon = self.style(icon_glyph, "1", icon_color)
         label_word = self._NOTICE_LABELS.get(key)
         label_part = f"{self.style(label_word, '1', icon_color)} " if label_word else ""
         self.print_line(f"  {icon} {label_part}{self.style(text, body_color)}")
 
     def status(self, text: str) -> None:
-        self.print_notice("status", text, "17", self.theme.status_bg, "38;2;236;220;184")
+        p = self.palette
+        self.print_notice("status", text, fg_ansi(p.accent_ink), self.theme.status_bg, fg_ansi(p.ink_secondary))
 
     def info(self, text: str) -> None:
-        self.print_notice("info", text, "15", self.theme.info_bg, self.theme.info_text)
+        p = self.palette
+        self.print_notice("info", text, fg_ansi(p.ink), self.theme.info_bg, self.theme.info_text)
 
     def success(self, text: str) -> None:
-        self.print_notice("ok", text, "15", self.theme.ok_bg, "38;2;186;239;203")
+        p = self.palette
+        self.print_notice("ok", text, fg_ansi(p.accent_ink), self.theme.ok_bg, fg_ansi(p.success))
 
     def warning(self, text: str) -> None:
-        self.print_notice("warn", text, "17", self.theme.warn_bg, self.theme.warning_text)
+        p = self.palette
+        self.print_notice("warn", text, fg_ansi(p.accent_ink), self.theme.warn_bg, self.theme.warning_text)
 
     def error(self, text: str) -> None:
-        self.print_notice("error", text, "15", self.theme.error_bg, self.theme.error_text)
+        p = self.palette
+        self.print_notice("error", text, fg_ansi(p.ink), self.theme.error_bg, self.theme.error_text)
 
     def error_panel(self, title: str, detail: str = "", tip: str = "") -> None:
-        """
-        Rich error block with a red left-accent bar, OpenCode panel style:
-
-          ▌ ✗ Error  Invalid API Key
-          ▌ Groq rejected the request · code invalid_api_key
-          ▌
-          ▌ ● Tip Run /key set groq to update your key
-        """
+        """Rich Desktop-aligned error block with Coral left rail and Gold tip."""
         import textwrap as _tw
         self.stop_spinner()
-        bar = self.style("▌", "1", "38;2;235;110;100")
-        wrap_w = min(self.content_width(), 72)
+        p = self.palette
+        bar = self.style("▌", fg_ansi(p.danger), bg_ansi(p.danger))
+        wrap_w = min(self.content_width() - 4, 72)
 
         self.print_line()
         self.print_line(
-            f"  {bar} {self.style('✗ Error', '1', '38;2;235;110;100')}  "
-            f"{self.style(title, '1', '38;2;255;218;214')}"
+            f"  {bar} {self.style('✗ Error', '1', fg_ansi(p.danger))}  "
+            f"{self.style(title, '1', fg_ansi(p.ink))}"
         )
         if detail:
             wrapped: list[str] = []
             for raw in detail.splitlines():
                 wrapped.extend(_tw.wrap(raw, width=wrap_w) or [""])
             for line in wrapped[:6]:
-                self.print_line(f"  {bar} {self.style(line, '38;2;220;170;168')}")
+                self.print_line(f"  {bar} {self.style(line, fg_ansi(p.ink_muted))}")
         if tip:
             self.print_line(f"  {bar}")
-            self.print_line(
-                f"  {bar} {self.style('●', '38;2;240;170;90')} "
-                f"{self.style('Tip', '1', '38;2;240;170;90')} "
-                f"{self.style(tip, '38;2;228;214;196')}"
-            )
+            tip_lines = _tw.wrap(tip, width=max(1, wrap_w - 6)) or [""]
+            tip_label = self.style("Tip", "1", fg_ansi(p.accent))
+            self.print_line(f"  {bar} {tip_label}  {self.style(tip_lines[0], fg_ansi(p.ink_secondary))}")
+            for line in tip_lines[1:]:
+                self.print_line(f"  {bar}      {self.style(line, fg_ansi(p.ink_secondary))}")
 
     def blocked(self, text: str) -> None:
         self.print_line()
@@ -862,7 +1018,8 @@ class ConsoleUI:
 
     def prompt(self, label: str = "you", hint: str = "") -> str:
         # Bare accent bar, matching OpenCode's input box left border.
-        bar = self.style("▌", self.theme.accent)
+        p = self.palette
+        bar = self.style("▌", fg_ansi(p.accent), bg_ansi(p.accent))
         return f"\n{bar} "
 
     def session_saved(self, session_path: Path) -> None:
@@ -1029,14 +1186,17 @@ class ConsoleUI:
     # ── Assistant message ─────────────────────────────────────────────────────
 
     def _print_thought_marker(self) -> None:
-        """OpenCode-style collapsed '+ Thought: <elapsed>' marker, shown once
-        per turn the moment the model starts emitting its answer."""
+        """Desktop-aligned collapsed thinking disclosure shown before the reply."""
         if not self._thought_pending:
             return
         self._thought_pending = False
         elapsed = time.monotonic() - self._turn_started_at
+        p = self.palette
+        glyph = "-" if ascii_required() else "·"
         self.print_line()
-        self.print_line(f"  {self.style('+ Thought: ' + _fmt_elapsed(elapsed), _THOUGHT)}")
+        self.print_line(
+            f"  {self.style(glyph + ' Thought for ' + _fmt_elapsed(elapsed), fg_ansi(p.thinking))}"
+        )
 
     def assistant(self, text: str) -> None:
         self._print_thought_marker()
@@ -1058,19 +1218,20 @@ class ConsoleUI:
     # ── Tool activity (inline compact) ───────────────────────────────────────
 
     def tool_activity(self, tool_name: str, summary: str) -> None:
-        icon = self.style("◆", "38;2;100;150;220")
-        name = self.style(tool_name, "38;2;180;210;255")
+        p = self.palette
+        icon = pixel_led(p.thinking, use_color=self.use_color, ascii_only=ascii_required())
+        name = self.style(tool_name, fg_ansi(p.thinking))
         args = self.dim(f"  {summary}") if summary else ""
         self.print_line(f"    {icon} {name}{args}")
 
     def tool_result_activity(self, tool_name: str, success: bool, summary: str) -> None:
-        # Compact one-liner per tool: '✓ read_file  12 lines read'.
+        p = self.palette
         if success:
-            icon = self.style("✓", "38;2;120;200;150")
+            icon = self.style("✓", "1", fg_ansi(p.success))
         else:
-            icon = self.style("✗", "38;2;220;100;100")
-        name = self.style(tool_name, "38;2;180;210;255")
-        detail = f"  {self.dim(summary)}" if summary else ""
+            icon = self.style("✗", "1", fg_ansi(p.danger))
+        name = self.style(tool_name, fg_ansi(p.thinking))
+        detail = f"  {self.style('· ' + summary, fg_ansi(p.ink_muted))}" if summary else ""
         self.print_line(f"  {icon} {name}{detail}")
 
     # ── Hidden events log ─────────────────────────────────────────────────────
@@ -1080,7 +1241,7 @@ class ConsoleUI:
 
     def begin_turn(self) -> None:
         self.stop_spinner()
-        self.spinner_message = "Makor is thinking"
+        self.spinner_message = "Apsara is thinking"
         self._spinner_start_time = time.monotonic()
         self.last_run_state = "running"
         self.mascot.begin_turn()
@@ -1107,12 +1268,14 @@ class ConsoleUI:
         if outcome == "ok":
             return
 
+        p = self.palette
+        dot_glyph = "*" if ascii_required() else "●"
         if outcome == "error":
-            square = self.style("◼", "38;2;220;100;100")
+            square = self.style(dot_glyph, "1", fg_ansi(p.danger))
         elif outcome == "blocked":
-            square = self.style("◼", "38;2;247;200;100")
+            square = self.style(dot_glyph, "1", fg_ansi(p.warning))
         else:
-            square = self.style("◼", self.theme.accent)
+            square = self.style(dot_glyph, "1", fg_ansi(p.accent))
 
         tail = [elapsed_text]
         if model_label:
@@ -1124,7 +1287,7 @@ class ConsoleUI:
 
         self.print_line()
         self.print_line(
-            f"  {square} {self.style(mode, '1', '38;2;200;210;228')}"
+            f"  {square} {self.style(mode, '1', fg_ansi(p.ink))}"
             f" {self.dim('· ' + ' · '.join(tail))}"
         )
 
@@ -1141,26 +1304,26 @@ class ConsoleUI:
             self.info("No hidden internal activity yet.")
             return
 
+        p = self.palette
         self.print_line()
         count = len(events)
         plural = "s" if count != 1 else ""
         self.print_line(
-            f"  {self.style('◇ Details', '1', _BRIGHT)}  "
+            f"  {self.style('Details', '1', fg_ansi(p.accent))}  "
             f"{self.dim(f'{count} internal step{plural}')}"
         )
         self.print_line()
 
-        bc = self.theme.border
-        bar = self.style("│", bc)
+        bar = self.style("▌", fg_ansi(p.border_strong), bg_ansi(p.border_strong))
         max_detail_w = min(self.content_width() - 4, 72)
         for index, event in enumerate(events, start=1):
-            kind_text = self.style(event.kind.upper(), "1", "38;2;140;170;220")
-            title_text = self.style(event.title, "38;2;210;218;235")
+            kind_text = self.style(event.kind.upper(), "1", fg_ansi(p.thinking))
+            title_text = self.style(event.title, fg_ansi(p.ink))
             self.print_line(f"  {bar} {kind_text}  {title_text}")
 
             if event.detail:
                 for dl in truncate_text(event.detail, max_lines=12, max_chars=900).splitlines():
-                    self.print_line(f"  {bar}   {self.style(dl[:max_detail_w], '38;2;175;182;200')}")
+                    self.print_line(f"  {bar}   {self.style(dl[:max_detail_w], fg_ansi(p.ink_muted))}")
 
             if index < count:
                 self.print_line(f"  {bar}")
@@ -1243,32 +1406,33 @@ class ConsoleUI:
         allow_editor: bool = False,
         allow_always: bool = True,
     ) -> str:
+        p = self.palette
         options = [
-            f"{self.badge('↵  approve', '17', '48;2;80;170;140')}",
-            f"{self.badge('n  reject', '17', '48;2;200;100;80')}",
+            f"{self.badge('↵  allow once', fg_ansi(p.accent_ink), bg_ansi(p.accent))}",
+            f"{self.badge('n  deny', fg_ansi(p.ink), bg_ansi(p.danger))}",
         ]
         if allow_always:
-            options.append(f"{self.badge('a  always', '17', '48;2;80;120;200')}")
+            options.append(f"{self.badge('a  allow session', fg_ansi(p.accent_ink), bg_ansi(p.thinking))}")
         if allow_view:
-            options.append(f"{self.badge('v  full diff', '17', '48;2;80;95;125')}")
+            options.append(f"{self.badge('v  full diff', fg_ansi(p.ink_secondary), bg_ansi(p.subtle_strong))}")
         if allow_editor:
-            options.append(f"{self.badge('e  editor', '15', '48;2;110;80;180')}")
+            options.append(f"{self.badge('e  editor', fg_ansi(p.ink_secondary), bg_ansi(p.subtle_strong))}")
         self.print_line(f"  {'  '.join(options)}")
 
         while True:
             key = self.read_single_key()
             if key in {"", "\r", "\n", "y", "Y"}:
-                self.print_line(f"  {self.style('  ↳ approved', '38;2;120;200;150')}")
+                self.print_line(f"  {self.style('  ↳ approved', fg_ansi(p.success))}")
                 return "approve"
             if allow_always and key in {"a", "A"}:
-                self.print_line(f"  {self.style('  ↳ always approve enabled', '38;2;120;180;255')}")
+                self.print_line(f"  {self.style('  ↳ always approve enabled', fg_ansi(p.thinking))}")
                 return "always"
             if allow_view and key in {"v", "V"}:
                 return "view"
             if allow_editor and key in {"e", "E"}:
                 return "editor"
             if key in {"n", "N", "\x1b", "q", "Q", "\x03"}:
-                self.print_line(f"  {self.style('  ↳ rejected', '38;2;220;120;100')}")
+                self.print_line(f"  {self.style('  ↳ rejected', fg_ansi(p.danger))}")
                 return "reject"
 
     def confirm_action(self, action: str, payload: dict[str, Any]) -> bool:
@@ -1298,12 +1462,12 @@ class ConsoleUI:
                 )
             return False
 
+        p = self.palette
         title, preview, diff_preview, diff_full, diff_editor, path_hint = describe_action(action, payload)
         self.print_line()
-        # Flat left-accent panel instead of a rounded box, OpenCode-style.
-        bar = self.style("▌", "1", "38;2;240;170;90")
-        label = self.style("Approve?", "1", "38;2;247;200;100")
-        title_styled = self.style(title, "1", "38;2;247;230;190")
+        bar = self.style("▌", fg_ansi(p.accent), bg_ansi(p.accent))
+        label = self.style("Permission required", "1", fg_ansi(p.accent))
+        title_styled = self.style(title, "1", fg_ansi(p.ink))
         self.print_line(f"  {bar} {label}  {title_styled}")
 
         if diff_preview:
@@ -1314,7 +1478,7 @@ class ConsoleUI:
                 self.render_diff_text(diff_preview)
         elif preview:
             self.print_line()
-            self.print_block(truncate_text(preview, max_lines=12, max_chars=900), "38;2;205;211;222")
+            self.print_block(truncate_text(preview, max_lines=12, max_chars=900), fg_ansi(p.ink_secondary))
 
         self.print_line()
         while True:
@@ -1325,7 +1489,7 @@ class ConsoleUI:
             )
             if choice == "view":
                 self.print_line()
-                self.print_notice("diff", "Full change preview", "15", "48;2;80;95;125", "38;2;210;220;240")
+                self.print_notice("diff", "Full change preview", fg_ansi(p.ink), bg_ansi(p.subtle_strong), fg_ansi(p.ink_secondary))
                 self.render_diff_text(diff_full)
                 continue
             if choice == "editor":
@@ -1371,7 +1535,14 @@ class ConsoleUI:
             temp_path = Path(temp_file.name)
 
         try:
-            self.print_notice("editor", f"Opening in {editor_command[0]}", "15", "48;2;80;95;125", "38;2;210;220;240")
+            p = self.palette
+            self.print_notice(
+                "editor",
+                f"Opening in {editor_command[0]}",
+                fg_ansi(p.ink),
+                bg_ansi(p.subtle_strong),
+                fg_ansi(p.ink_secondary),
+            )
             subprocess.run(editor_command + [str(temp_path)], check=False)
             return True
         except FileNotFoundError:
@@ -1386,18 +1557,20 @@ class ConsoleUI:
     # ── Misc display helpers ──────────────────────────────────────────────────
 
     def tool_call(self, name: str, arguments: dict[str, Any]) -> None:
+        p = self.palette
         arguments_text = json.dumps(arguments, ensure_ascii=True)
         self.log_event("tool_call", name, arguments_text)
         self.print_line(
-            f"  {self.badge('tool', '15', '48;2;50;100;170')} "
-            f"{self.style(name, '38;2;180;210;255')}"
+            f"  {self.badge('tool', fg_ansi(p.accent_ink), bg_ansi(p.thinking))} "
+            f"{self.style(name, fg_ansi(p.thinking))}"
         )
-        self.print_block(arguments_text, "38;2;160;190;220")
+        self.print_block(arguments_text, fg_ansi(p.ink_muted))
 
     def tool_result(self, result: str) -> None:
+        p = self.palette
         self.log_event("tool_result", "Output received", result)
         self.print_line(
-            f"  {self.badge('result', '15', '48;2;40;90;155')} "
-            f"{self.style('Tool output', '38;2;180;210;255')}"
+            f"  {self.badge('result', fg_ansi(p.accent_ink), bg_ansi(p.success))} "
+            f"{self.style('Tool output', fg_ansi(p.ink_secondary))}"
         )
-        self.print_block(result, "38;2;210;220;235")
+        self.print_block(result, fg_ansi(p.ink_secondary))

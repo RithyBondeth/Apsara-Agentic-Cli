@@ -113,6 +113,12 @@ def _add_shared_options(subparser: argparse.ArgumentParser) -> None:
                            help="Force colored terminal output.")
     subparser.add_argument("--no-color", dest="color", action="store_false",
                            help="Disable colored terminal output.")
+    subparser.add_argument(
+        "--theme",
+        choices=["dark", "light"],
+        default=None,
+        help="UI color theme: dark (Khmer Dusk) or light (Angkor Sandstone).",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
