@@ -37,6 +37,8 @@ class CliUi:
     welcome_frame_delay_ms: Optional[int] = None
     mascot: Optional[bool] = None
     mascot_animation: Optional[bool] = None
+    theme_mode: Optional[str] = None
+    welcome_topography: Optional[bool] = None
 
 
 @dataclass
@@ -298,6 +300,10 @@ def load_cli_config(
         ),
         mascot=_optional_bool(ui_raw.get("mascot"), "ui.mascot"),
         mascot_animation=_optional_bool(ui_raw.get("mascot_animation"), "ui.mascot_animation"),
+        theme_mode=_optional_str(ui_raw.get("theme_mode"), "ui.theme_mode"),
+        welcome_topography=_optional_bool(
+            ui_raw.get("welcome_topography"), "ui.welcome_topography"
+        ),
     )
 
     theme_raw = ui_raw.get("theme", {})

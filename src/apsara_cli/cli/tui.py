@@ -1,22 +1,17 @@
 """
-Full-screen split-pane TUI with a scrollable boxed transcript, persistent
-details sidebar, focused composer, centered overlays, and compact telemetry
-bar. On narrow terminals the sidebar collapses to protect the conversation.
+Full-screen split-pane TUI aligned with Apsara Agentic Desktop's design system:
+Khmer Dusk Obsidian (dark) & Angkor Sandstone Parchment (light) themes, Temple
+Gold & Celestial Azure accents, Bayer-dithered ambient ASCII topography welcome
+sanctuary, live 7-state pixel Apsara mascot in the sidebar and approval card,
+framed composer with @file & /command autocomplete, unified Ctrl+K Command
+Palette, and Zed/Desktop-inspired header & status strip.
 
-Design note: this file does NOT reimplement any of ConsoleUI's formatting
-logic (badges, diffs, markdown/code rendering, confirm-dialog boxes, the
-/models picker) -- `TuiConsoleUI` only swaps *where* that already-styled
-output goes (into an in-memory transcript buffer that gets redrawn, instead
-of straight to stdout). Most interactive flows (confirmations, the /models
-picker) stay fully inline this way: they call ui.print_line()/read_single_key()
-like any other command, and nothing ever leaves the running Application or
-erases the screen.
-
-Agent turns run on a worker thread so synchronous tool-approval callbacks can
-wait while prompt-toolkit keeps painting and operating a native review overlay.
-The passthrough path remains only as a defensive fallback for blocking console
-calls made before the full-screen application is attached.
+Design note: `TuiConsoleUI` still inherits ConsoleUI's formatting logic and
+redirects output into an in-memory responsive transcript buffer that reflows
+cleanly on terminal resize and live dark/light theme switches.
 """
+
+from __future__ import annotations
 
 import asyncio
 import os
@@ -25,8 +20,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
-
+from typing import Any, Callable, Optional
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
@@ -57,12 +51,14 @@ from prompt_toolkit.layout.processors import (
     Processor,
     Transformation,
 )
-from prompt_toolkit.styles import Style
+from prompt_toolkit.styles import DynamicStyle
 from prompt_toolkit.widgets import Frame
 
+from apsara_cli.cli.banner import banner_taglines, brand_wordmark, welcome_art
 from apsara_cli.cli.chat import (
     build_mode_line,
     build_model_rows,
+    build_ui_theme,
     execute_instruction,
     handle_chat_command,
     save_if_needed,
@@ -70,7 +66,11 @@ from apsara_cli.cli.chat import (
 )
 from apsara_cli.cli.input import SlashCompleter, color_depth_for_ui
 from apsara_cli.cli.options import resolve_runtime_options
-from apsara_cli.cli.session import load_session_messages, load_session_usage, sanitize_session_name
+from apsara_cli.cli.session import (
+    load_session_messages,
+    load_session_usage,
+    sanitize_session_name,
+)
 from apsara_cli.engine.models import (
     format_context_window,
     is_key_available,
@@ -78,24 +78,40 @@ from apsara_cli.engine.models import (
     model_availability,
     model_price_label,
 )
+from apsara_cli.shared.mascot import ascii_required
+from apsara_cli.shared.theme import (
+    GitStatusCache,
+    bg_ansi,
+    blend_hex,
+    build_tui_style,
+    fg_ansi,
+    keycap,
+    pixel_divider,
+    pixel_led,
+    time_of_day_greeting,
+    topography_region_fragments,
+)
 from apsara_cli.shared.ui import (
     ConsoleUI,
-    PANEL_BACKGROUND_ANSI,
-    PANEL_BACKGROUND_HEX,
-    Theme,
     action_allows_blanket_approval,
     describe_action,
+    highlight_prompt_tokens,
     terminal_width,
 )
 
-# Accent / chrome colors (ANSI truecolor), kept in one place.
-_ACCENT = "38;2;96;150;250"      # blue left-bar / user accent
-_DIMTXT = "38;2;120;125;138"
+
 _PANEL_GUTTER = 3
 _SIDEBAR_CONTENT_WIDTH = 34
 _SIDEBAR_TOTAL_WIDTH = _SIDEBAR_CONTENT_WIDTH + (_PANEL_GUTTER * 2)
 _MIN_CONVERSATION_WIDTH = 48
 _MIN_CARD_PANEL_WIDTH = 8
+
+_QUICK_STARTERS: tuple[tuple[str, str, str], ...] = (
+    ("1", "Explain codebase", "Walk me through the architecture and key files of this project."),
+    ("2", "Find bugs", "Review this project for subtle bugs or edge cases."),
+    ("3", "Write tests", "Suggest and add unit tests for uncovered modules."),
+    ("4", "Review diff", "/diff"),
+)
 
 
 def _welcome_panel_width(columns: int) -> int:
@@ -108,6 +124,22 @@ def _welcome_panel_width(columns: int) -> int:
 def _model_needs_key(model: str) -> bool:
     entry = lookup_model(model)
     return bool(entry and entry.tier != "local" and not is_key_available(entry))
+
+
+def _shorten_path(path: str, width: int = 29) -> str:
+    if len(path) <= width:
+        return path
+    return "…" if width <= 1 else "…" + path[-(width - 1):]
+
+
+def _display_workspace_path(workspace_root: Path) -> str:
+    home = Path.home()
+    try:
+        if workspace_root.is_relative_to(home):
+            return str(Path("~") / workspace_root.relative_to(home))
+    except Exception:
+        pass
+    return str(workspace_root)
 
 
 class TurnController:
@@ -143,24 +175,28 @@ class TurnController:
 
 
 class _ResponsiveCard:
-    """Semantic transcript entry rendered at the pane's current width."""
+    """Semantic transcript entry rendered at the pane's current width and theme."""
 
-    __slots__ = ("role", "text", "timestamp", "rendered_width", "rendered_lines")
+    __slots__ = (
+        "role",
+        "text",
+        "timestamp",
+        "rendered_width",
+        "rendered_mode",
+        "rendered_lines",
+    )
 
     def __init__(self, role: str, text: str, timestamp: Optional[str] = None) -> None:
         self.role = role
         self.text = text
         self.timestamp = timestamp or datetime.now().strftime("%I:%M").lstrip("0")
         self.rendered_width: Optional[int] = None
+        self.rendered_mode: Optional[str] = None
         self.rendered_lines: list[str] = []
 
 
 class TuiConsoleUI(ConsoleUI):
-    """
-    ConsoleUI backend for the full-screen TUI. All higher-level formatting
-    methods are inherited unchanged from ConsoleUI; only the low-level
-    output primitives are overridden here.
-    """
+    """ConsoleUI backend for the full-screen Desktop-aligned TUI."""
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -172,6 +208,8 @@ class TuiConsoleUI(ConsoleUI):
         self._spinner_task: Optional[asyncio.Task] = None
         self.sidebar_visible = True
         self.native_confirmation_handler = None
+        self._theme_change_callbacks: list[Callable[[], None]] = []
+        self._ambient_phase: float = 0.0
 
     def content_width(self, fallback: Optional[int] = None) -> int:
         """Use the full conversation pane, stopping at the sidebar."""
@@ -191,12 +229,23 @@ class TuiConsoleUI(ConsoleUI):
                 pass
         return max(1, columns)
 
+    def terminal_rows(self) -> int:
+        if self.app is not None:
+            try:
+                return max(1, self.app.output.get_size().rows)
+            except Exception:
+                pass
+        return 24
+
     def sidebar_is_rendered(self) -> bool:
         required = _SIDEBAR_TOTAL_WIDTH + 1 + _MIN_CONVERSATION_WIDTH
         return self.sidebar_visible and self.terminal_columns() >= required
 
     def attach(self, app: Application) -> None:
         self.app = app
+
+    def on_theme_change(self, callback: Callable[[], None]) -> None:
+        self._theme_change_callbacks.append(callback)
 
     def _invalidate(self) -> None:
         if self.app is not None:
@@ -208,17 +257,23 @@ class TuiConsoleUI(ConsoleUI):
     def _mascot_changed(self) -> None:
         self._invalidate()
 
-    async def _mascot_loop(self) -> None:
-        """Paint on the main application loop, even while the worker waits."""
-        while True:
-            await asyncio.sleep(.25)
-            if self.mascot.enabled and self.mascot.animation:
-                self._invalidate()
+    def _theme_changed(self) -> None:
+        for item in self.lines:
+            if isinstance(item, _ResponsiveCard):
+                item.rendered_width = None
+                item.rendered_mode = None
+        for cb in self._theme_change_callbacks:
+            cb()
+        self._invalidate()
 
-    def terminal_rows(self) -> int:
-        if self.app is not None:
-            return max(1, self.app.output.get_size().rows)
-        return 24
+    async def _mascot_loop(self) -> None:
+        """Paint living mascot motion and calm welcome topography drift."""
+        while True:
+            await asyncio.sleep(0.25)
+            if self.mascot.animation:
+                self._ambient_phase += 0.25
+                if self.mascot.enabled:
+                    self._invalidate()
 
     # ── Output primitives ─────────────────────────────────────────────────
 
@@ -231,21 +286,35 @@ class TuiConsoleUI(ConsoleUI):
         self._invalidate()
 
     def _user_card_lines(self, card: "_ResponsiveCard", width: int) -> list[str]:
-        """Reflow a user request on the shared filled panel surface."""
+        """Reflow a user prompt on Desktop's userBubble surface with @file / /cmd highlights."""
+        from rich.text import Text
+
+        p = self.palette
+        bubble_bg = bg_ansi(p.user_bubble)
         card_width = max(2, width - 2)
         body_width = max(1, card_width - 1)
         horizontal_padding = min(3, max(0, (body_width - 1) // 2))
         inner_width = max(1, body_width - (horizontal_padding * 2))
-        bar = self.style("▌", "1", _ACCENT)
+        bar = self.style("▌", fg_ansi(p.thinking), bg_ansi(p.thinking))
+        gutter = " " * horizontal_padding
 
-        def card_line(content: str = "", color: str = "38;2;225;230;242") -> str:
-            clipped = content[:inner_width]
+        def card_line(raw_content: str = "", *, styled: Optional[str] = None, color: Optional[str] = None) -> str:
+            if styled is not None:
+                vis = Text.from_ansi(styled).cell_len
+                pad_right = " " * max(inner_width - vis, 0)
+                if self.use_color:
+                    body_styled = (
+                        f"\033[{bubble_bg}m{gutter}\033[0m"
+                        f"{styled}"
+                        f"\033[{bubble_bg}m{pad_right}{gutter}\033[0m"
+                    )
+                else:
+                    body_styled = f"{gutter}{Text.from_ansi(styled).plain}{pad_right}{gutter}"
+                return f"  {bar}{body_styled}"
+            clipped = raw_content[:inner_width]
             padded = clipped.ljust(inner_width)
-            gutter = " " * horizontal_padding
-            return (
-                f"  {bar}"
-                f"{self.style(gutter + padded + gutter, color, PANEL_BACKGROUND_ANSI)}"
-            )
+            fg_code = color or fg_ansi(p.ink)
+            return f"  {bar}{self.style(gutter + padded + gutter, fg_code, bubble_bg)}"
 
         lines = [card_line()]
         for raw in card.text.split("\n"):
@@ -255,21 +324,31 @@ class TuiConsoleUI(ConsoleUI):
                 replace_whitespace=False,
                 drop_whitespace=True,
             ) or [""]
-            lines.extend(card_line(line) for line in wrapped)
+            for seg in wrapped:
+                clipped = seg[:inner_width]
+                highlighted = highlight_prompt_tokens(
+                    clipped,
+                    p,
+                    use_color=self.use_color,
+                    base_fg=fg_ansi(p.ink),
+                    bg_code=bubble_bg,
+                )
+                lines.append(card_line(styled=highlighted))
         lines.extend([
             card_line(),
-            card_line(f"you  {card.timestamp}", "2;38;2;112;116;126"),
+            card_line(f"you  {card.timestamp}", color=f"2;{fg_ansi(p.ink_faint)}"),
             card_line(),
         ])
         return lines
 
     def rendered_lines(self) -> list[str]:
-        """Expand responsive cards using the terminal's current dimensions."""
+        """Expand responsive cards using the terminal's current width and theme."""
         rendered: list[str] = []
         card_width = max(_MIN_CARD_PANEL_WIDTH, self.content_width() - 3)
+        mode = self.palette.mode
         for item in self.lines:
             if isinstance(item, _ResponsiveCard):
-                if item.rendered_width != card_width:
+                if item.rendered_width != card_width or item.rendered_mode != mode:
                     item.rendered_lines = (
                         self._user_card_lines(item, card_width)
                         if item.role == "user"
@@ -278,6 +357,7 @@ class TuiConsoleUI(ConsoleUI):
                         )
                     )
                     item.rendered_width = card_width
+                    item.rendered_mode = mode
                 rendered.extend(item.rendered_lines)
             else:
                 rendered.extend(str(item).split("\n"))
@@ -291,9 +371,6 @@ class TuiConsoleUI(ConsoleUI):
         self._invalidate()
 
     def _print_typed(self, prefix: str, content: str, color_code: str, delay: float) -> None:
-        # No fake per-character typing effect inside the pane -- the LLM's
-        # real token stream already provides the incremental feel via
-        # stream_text_chunk. Append the fully-styled line in one shot.
         if self._passthrough or self.app is None:
             super()._print_typed(prefix, content, color_code, delay)
             return
@@ -301,19 +378,7 @@ class TuiConsoleUI(ConsoleUI):
         self.lines.append(f"{prefix}{self.style(content, color_code)}")
         self._invalidate()
 
-    def stream_text_start(self) -> None:
-        super().stream_text_start()
-
-    def stream_text_chunk(self, chunk: str) -> None:
-        super().stream_text_chunk(chunk)
-
-    def stream_text_end(self) -> None:
-        super().stream_text_end()
-
     def redraw_block(self, prev_line_count: int, new_lines: list[str]) -> None:
-        """Splice the transcript buffer in place instead of touching real
-        stdout — keeps inline pickers (e.g. /models) inside the scrolling
-        chat pane rather than a separate screen."""
         if self._passthrough or self.app is None:
             super().redraw_block(prev_line_count, new_lines)
             return
@@ -322,7 +387,7 @@ class TuiConsoleUI(ConsoleUI):
         self.lines.extend(new_lines)
         self._invalidate()
 
-    # ── Spinner: asyncio ticker instead of a raw-stdout thread ───────────
+    # ── Spinner: asyncio ticker instead of raw-stdout thread ─────────────
 
     def start_spinner(self, message: str) -> None:
         if self._passthrough or self.app is None:
@@ -331,11 +396,12 @@ class TuiConsoleUI(ConsoleUI):
         self.spinner_message = message
         self._spinner_start_time = time.monotonic()
         self.spinner_stop_event.clear()
-        # Agent events arrive on a worker loop that closes after each turn.
-        # Keep animation tasks on the application's loop so exit cancels them.
+
         def start_tick() -> None:
-            if (not self.spinner_stop_event.is_set()
-                    and (self._spinner_task is None or self._spinner_task.done())):
+            if (
+                not self.spinner_stop_event.is_set()
+                and (self._spinner_task is None or self._spinner_task.done())
+            ):
                 self._spinner_task = self.app.create_background_task(self._spinner_loop())
 
         if self.app.loop is not None:
@@ -370,10 +436,10 @@ class TuiConsoleUI(ConsoleUI):
             return
         self.spinner_message = action
 
-    # ── Transcript panels (used by the submit handler) ────────────────────
+    # ── Transcript panels ────────────────────────────────────────────────
 
     def append_user_message(self, text: str) -> None:
-        """Store a user request so it can reflow when the pane resizes."""
+        """Store a user request so it reflows on resize or theme switch."""
         self.lines.append("")
         self.lines.append(_ResponsiveCard("user", text))
         self._invalidate()
@@ -397,10 +463,6 @@ class TuiConsoleUI(ConsoleUI):
         return self._run_passthrough(lambda: super(TuiConsoleUI, self).prompt_confirmation_choice(**kwargs))
 
     def _run_passthrough(self, fn):
-        """
-        Hand the real terminal to a blocking call, then force the outer
-        full-screen app to fully repaint once it's done.
-        """
         self._passthrough = True
         if self.app is not None:
             try:
@@ -419,8 +481,6 @@ class _ScrollTextControl(FormattedTextControl):
 
     def create_content(self, width, height):
         content = super().create_content(width, height)
-        # Worker output can change after fragments are captured but before the
-        # cursor callback runs. Never index the snapshot with a newer position.
         cursor = content.cursor_position
         content.cursor_position = Point(
             x=cursor.x, y=max(0, min(cursor.y, content.line_count - 1))
@@ -429,54 +489,63 @@ class _ScrollTextControl(FormattedTextControl):
 
 
 class _PlaceholderProcessor(Processor):
-    """OpenCode-style dim hint text shown inside the input box while empty."""
+    """Subtle hint text shown inside the composer while empty."""
 
-    def __init__(self, text: str) -> None:
-        self.text = text
+    def __init__(self, text_provider: Callable[[], str]) -> None:
+        self._text_provider = text_provider
 
     def apply_transformation(self, ti):
         if ti.lineno == 0 and not ti.document.text:
-            return Transformation([("class:placeholder", self.text)])
+            return Transformation([("class:placeholder", self._text_provider())])
         return Transformation(ti.fragments)
 
 
-# ── Sidebar / status bar rendering ────────────────────────────────────────
-
-def _shorten_path(path: str, width: int = 29) -> str:
-    if len(path) <= width:
-        return path
-    return "…" if width <= 1 else "…" + path[-(width - 1):]
+# ── Sidebar, top bar, approval & status bar rendering ─────────────────────────
 
 
-# Sidebar accent colors — one hue per section, plus tier/health colors.
-_C_CONTEXT = "38;2;110;200;235"   # cyan
-_C_MODEL = "38;2;190;150;250"     # violet
-_C_SESSION = "38;2;130;210;160"   # green
-_C_WORKSPACE = "38;2;240;190;110" # gold
-_C_CARD = "38;2;130;170;250"      # blue
-_C_VALUE = "38;2;225;230;242"     # bright values
-_TIER_COLORS = {"free": "38;2;130;210;160", "paid": "38;2;240;190;110", "local": "38;2;140;180;250"}
+def _mascot_state_color(ui: ConsoleUI) -> str:
+    p = ui.palette
+    return {
+        "idle": p.accent,
+        "thinking": p.thinking,
+        "working": p.accent,
+        "verifying": p.thinking,
+        "speaking": p.thinking,
+        "waiting": p.warning,
+        "retrying": p.warning,
+        "success": p.success,
+        "unverified": p.warning,
+        "blocked": p.warning,
+        "error": p.danger,
+        "cancelled": p.ink_muted,
+    }.get(ui.mascot.state, p.accent)
 
-_SIDEBAR_RULE_W = 27
+
+def _sidebar_section(ui: ConsoleUI, title: str, accent_hex: str) -> list[str]:
+    """Desktop-inspired sidebar section with pixel-stippled divider and clean editorial header."""
+    p = ui.palette
+    plain = ascii_required()
+    rule = pixel_divider(_SIDEBAR_CONTENT_WIDTH - 2, p, bg_hex=p.sidebar, use_color=ui.use_color, ascii_only=plain)
+    header = f" {ui.style(title.upper(), '1', fg_ansi(accent_hex))}"
+    return [f" {rule}", header]
 
 
-def _section(ui: "ConsoleUI", icon: str, title: str, color: str) -> str:
-    """Colored section header with a faint trailing rule: '◍ Context ────'."""
-    rule = "─" * max(_SIDEBAR_RULE_W - len(title) - len(icon) - 2, 0)
-    return f" {ui.style(icon + ' ' + title, '1', color)} {ui.style(rule, '2', color)}"
-
-
-def _meter(ui: "ConsoleUI", pct: int, width: int = 10) -> str:
-    """Colored usage meter: '▰▰▰▱▱▱▱▱▱▱ 30%'."""
+def _meter(ui: ConsoleUI, pct: int, width: int = 12) -> str:
+    """Desktop-tuned usage meter using universal crisp pixel blocks."""
+    p = ui.palette
     filled = max(0, min(width, round(pct / 100 * width)))
     if pct < 70:
-        color = "38;2;120;200;150"
+        color = fg_ansi(p.success)
     elif pct < 90:
-        color = "38;2;247;200;100"
+        color = fg_ansi(p.warning)
     else:
-        color = "38;2;235;110;100"
-    bar = ui.style("▰" * filled, color) + ui.style("▱" * (width - filled), "38;2;62;68;86")
-    return f"{bar} {ui.style(f'{pct}%', color)}"
+        color = fg_ansi(p.danger)
+    empty_color = fg_ansi(p.border_strong)
+    if ascii_required():
+        bar = ui.style("#" * filled, color) + ui.style("-" * (width - filled), empty_color)
+    else:
+        bar = ui.style("█" * filled, color) + ui.style("░" * (width - filled), empty_color)
+    return f"{bar} {ui.style(f'{pct}%', '1', color)}"
 
 
 def _sidebar_text(
@@ -486,165 +555,198 @@ def _sidebar_text(
     session_label: str,
     history: list[dict[str, Any]],
     session_started: str,
+    git_cache: Optional[GitStatusCache] = None,
 ) -> ANSI:
     from apsara_cli import __version__
 
-    body: list[str] = []
+    p = ui.palette
+    plain = ascii_required()
+    ink = fg_ansi(p.ink)
+    sec = fg_ansi(p.ink_secondary)
+    muted = fg_ansi(p.ink_muted)
+    faint = fg_ansi(p.ink_faint)
+    gold = fg_ansi(p.accent)
+    azure = fg_ansi(p.thinking)
+    emerald = fg_ansi(p.success)
+    coral = fg_ansi(p.danger)
+    warn = fg_ansi(p.warning)
+
+    body: list[str] = [""]
     lines = body.append
 
-    # Session title + start time, like OpenCode's 'New session – <ts>'.
-    lines("")
-    lines(f" {ui.style('◆', ui.theme.accent)} {ui.style(session_label, '1', _C_VALUE)}")
-    lines(f"   {ui.style(session_started, _DIMTXT)}")
+    # ── Brand header matching Desktop WorkspaceSidebar ────────────────────
+    lines(
+        f" {brand_wordmark(ui)}  "
+        f"{ui.style('v' + __version__, faint)}"
+    )
+    meta_max = _SIDEBAR_CONTENT_WIDTH - 3
+    meta_plain = f"{session_label} · {session_started}"
+    if len(meta_plain) > meta_max:
+        meta_plain = meta_plain[: max(1, meta_max - 1)] + "…"
+    lines(f" {ui.style(meta_plain, faint)}")
+
+    # ── Clean compact status line (no chunky block mascot in panel) ──────
+    state_hex = _mascot_state_color(ui)
+    state_text = ui.mascot.label()
+    lines(
+        f" {pixel_led(state_hex, use_color=ui.use_color, ascii_only=plain)} "
+        f"{ui.style(state_text, '1', fg_ansi(state_hex))}"
+    )
     lines("")
 
-    # Context is current request capacity. Session tokens are cumulative usage.
+    # ── Context & Usage ──────────────────────────────────────────────────
     total = ui._session_total_tokens
     context_tokens = ui._context_tokens
     context_budget = ui._context_budget
     entry = lookup_model(current_model)
-    lines(_section(ui, "◍", "Context", _C_CONTEXT))
+    body.extend(_sidebar_section(ui, "Context", p.thinking))
     if context_budget:
         pct = min(100, int(context_tokens / context_budget * 100))
         lines(f"   {_meter(ui, pct)}")
     lines(
-        f"   {ui.style(f'{context_tokens:,}', _C_VALUE)} "
-        f"{ui.style(f'/ {context_budget:,} context', _DIMTXT)}"
+        f"   {ui.style(f'{context_tokens:,}', ink)} "
+        f"{ui.style(f'/ {context_budget:,} ctx', faint)}"
     )
-    lines(f"   {ui.style(f'{total:,}', _C_VALUE)} {ui.style('session tokens', _DIMTXT)}")
+    lines(f"   {ui.style(f'{total:,}', sec)} {ui.style('session tokens', faint)}")
     if ui._session_estimated_tokens:
         lines(
-            f"   {ui.style(f'~{ui._session_estimated_tokens:,}', '38;2;247;200;100')} "
-            f"{ui.style('estimated input · provider omitted usage', _DIMTXT)}"
+            f"   {ui.style(f'~{ui._session_estimated_tokens:,}', warn)} "
+            f"{ui.style('estimated input', faint)}"
         )
     lines(
-        f"   {ui.style(f'in {ui._session_prompt_tokens:,} · out {ui._session_completion_tokens:,}', _DIMTXT)}"
+        f"   {ui.style(f'in {ui._session_prompt_tokens:,} · out {ui._session_completion_tokens:,}', faint)}"
     )
     if ui._session_cached_tokens or ui._session_cache_creation_tokens or ui._session_reasoning_tokens:
         lines(
-            f"   {ui.style(f'cached {ui._session_cached_tokens:,} · cache write {ui._session_cache_creation_tokens:,}', _DIMTXT)}"
+            f"   {ui.style(f'cached {ui._session_cached_tokens:,} · write {ui._session_cache_creation_tokens:,}', faint)}"
         )
-        lines(f"   {ui.style(f'reasoning {ui._session_reasoning_tokens:,}', _DIMTXT)}")
-    lines(f"   {ui.style(ui.session_cost_label(), '38;2;130;210;160')} {ui.style('cost', _DIMTXT)}")
+        if ui._session_reasoning_tokens:
+            lines(f"   {ui.style(f'reasoning {ui._session_reasoning_tokens:,}', faint)}")
+    lines(f"   {ui.style(ui.session_cost_label(), emerald)} {ui.style('cost', faint)}")
     if ui.rate_limit_label():
-        lines(f"   {ui.style(ui.rate_limit_label(), _DIMTXT)}")
+        lines(f"   {ui.style(ui.rate_limit_label(), faint)}")
     lines("")
 
+    # ── Active turn budget (when running) ────────────────────────────────
     budget = ui._run_budget
     if budget:
-        lines(_section(ui, "◷", "Turn budget", _C_CONTEXT))
-        lines(f"   {budget['steps_used']}/{budget['step_limit']} steps · "
-              f"{budget['tool_calls_used']}/{budget['tool_call_limit']} tools")
-        spent = budget['reported_usage'] + budget['estimated_usage']
-        lines(f"   {spent:,}/{budget['usage_limit']:,} tokens")
-        if not budget['usage_complete']:
-            lines(f"   {ui.style('Includes reserved estimates', '38;2;247;200;100')}")
-        lines(f"   {budget['reused_checks']} results reused")
+        body.extend(_sidebar_section(ui, "Turn budget", p.thinking))
+        lines(
+            f"   {ui.style(str(budget['steps_used']), ink)}"
+            f"{ui.style('/' + str(budget['step_limit']) + ' steps · ', faint)}"
+            f"{ui.style(str(budget['tool_calls_used']), ink)}"
+            f"{ui.style('/' + str(budget['tool_call_limit']) + ' tools', faint)}"
+        )
+        spent = budget["reported_usage"] + budget["estimated_usage"]
+        usage_limit = budget["usage_limit"]
+        lines(f"   {ui.style(f'{spent:,}', sec)}{ui.style(f'/{usage_limit:,} tokens', faint)}")
+        if not budget["usage_complete"]:
+            lines(f"   {ui.style('Includes reserved estimates', warn)}")
         if budget.get("phase"):
             phase = budget["phase"]
-            spent = budget.get("phase_spent", {}).get(phase, 0)
-            limit = budget.get("phase_current_limit", budget.get("phase_limits", {}).get(phase, budget["usage_limit"]))
+            p_spent = budget.get("phase_spent", {}).get(phase, 0)
+            p_limit = budget.get(
+                "phase_current_limit",
+                budget.get("phase_limits", {}).get(phase, budget["usage_limit"]),
+            )
             if phase == "finish":
-                lines(f"   Finish · {spent:,} used · {budget.get('phase_available', 0):,} available")
+                lines(f"   {ui.style(f'Finish · {p_spent:,} used', muted)}")
             else:
-                lines(f"   {phase.title()} · {spent:,}/{limit:,} tokens")
+                lines(f"   {ui.style(f'{phase.title()} · {p_spent:,}/{p_limit:,}', muted)}")
         lines("")
 
-    # Model: name, provider · tier, context window, key status.
+    # ── Model ────────────────────────────────────────────────────────────
     key_ok = True
     if entry:
         key_ok = is_key_available(entry) or entry.tier == "local"
-        tier_color = _TIER_COLORS.get(entry.tier, _DIMTXT)
-        lines(_section(ui, "✦", "Model", _C_MODEL))
-        lines(f"   {ui.style(entry.display_name, '1', _C_VALUE)}")
+        tier_hex = {"free": p.success, "paid": p.accent, "local": p.thinking}.get(entry.tier, p.ink_muted)
+        body.extend(_sidebar_section(ui, "Model", p.accent))
+        lines(f"   {ui.style(entry.display_name, '1', ink)}")
         lines(
-            f"   {ui.style(entry.provider.capitalize(), '38;2;190;200;220')}"
-            f" {ui.style('·', _DIMTXT)} {ui.style(entry.tier, tier_color)}"
+            f"   {ui.style(entry.provider.capitalize(), sec)}"
+            f" {ui.style('·', faint)} {ui.style(entry.tier, fg_ansi(tier_hex))}"
         )
-        lines(f"   {ui.style(model_price_label(entry.model_id), _DIMTXT)}")
-        lines(f"   {ui.style(format_context_window(entry.context_window) + ' ctx', _DIMTXT)}")
-        lines(
-            f"   {ui.style('Key configured', _DIMTXT)}"
-            if key_ok
-            else f"   {ui.style(f'✗ needs {entry.env_var}', '38;2;235;110;100')}"
-        )
+        lines(f"   {ui.style(model_price_label(entry.model_id), faint)}")
+        lines(f"   {ui.style(format_context_window(entry.context_window) + ' context', faint)}")
+        if key_ok:
+            lines(
+                f"   {pixel_led(p.success, use_color=ui.use_color, ascii_only=plain)} "
+                f"{ui.style('Key configured', muted)}"
+            )
+        else:
+            lines(
+                f"   {pixel_led(p.danger, use_color=ui.use_color, ascii_only=plain)} "
+                f"{ui.style(f'needs {entry.env_var}', coral)}"
+            )
         lines("")
 
-    # Session detail: turns, messages, mode and governance flags.
+    # ── Session & Workspace ──────────────────────────────────────────────
     turns = sum(1 for m in history if m.get("role") == "user")
     turn_word = "turns" if turns != 1 else "turn"
-    lines(_section(ui, "❯", "Session", _C_SESSION))
+    mode_word = turn_mode_word(options)
+    mode_hex = {"Dry-run": p.warning, "Read-only": p.thinking}.get(mode_word, p.accent)
+
+    body.extend(_sidebar_section(ui, "Session", p.success))
     lines(
-        f"   {ui.style(str(turns), _C_VALUE)} {ui.style(turn_word, _DIMTXT)}"
-        f" {ui.style('·', _DIMTXT)} {ui.style(str(len(history)), _C_VALUE)} {ui.style('messages', _DIMTXT)}"
+        f"   {ui.style(str(turns), ink)} {ui.style(turn_word, faint)}"
+        f" {ui.style('·', faint)} {ui.style(str(len(history)), ink)} {ui.style('messages', faint)}"
     )
-    if options.dry_run:
-        lines(f"   {ui.style('mode', _DIMTXT)}  {ui.style('Dry-run', '1', '38;2;247;200;100')}")
-    elif options.read_only:
-        lines(f"   {ui.style('mode', _DIMTXT)}  {ui.style('Read-only', '1', '38;2;240;170;90')}")
-    else:
-        lines(f"   {ui.style('mode', _DIMTXT)}  {ui.style('Build', '1', ui.theme.accent)}")
-    bash_state = (
-        ui.style("enabled", "38;2;130;210;160") if options.allow_bash else ui.style("off", _DIMTXT)
-    )
-    lines(f"   {ui.style('bash', _DIMTXT)}  {bash_state}")
+    lines(f"   {ui.style('mode ', faint)} {ui.style(mode_word, '1', fg_ansi(mode_hex))}")
+    lines(f"   {ui.style('theme', faint)} {ui.style(p.name, gold)}")
+    bash_state = ui.style("enabled", emerald) if options.allow_bash else ui.style("off", faint)
+    lines(f"   {ui.style('bash ', faint)} {bash_state}")
     if options.auto_approve:
-        lines(
-            f"   {ui.style('file auto-approve', _DIMTXT)}  "
-            f"{ui.style('on', '38;2;247;200;100')}"
-        )
+        lines(f"   {ui.style('auto-approve', faint)} {ui.style('on', warn)}")
     steps = len(ui.latest_hidden_events)
     if steps:
         step_word = "steps" if steps != 1 else "step"
         lines(
-            f"   {ui.style('last turn', _DIMTXT)} {ui.style(str(steps), _C_VALUE)}"
-            f" {ui.style(step_word + ' · /details', _DIMTXT)}"
+            f"   {ui.style('last ', faint)} {ui.style(str(steps), ink)}"
+            f" {ui.style(step_word + ' · /details', faint)}"
         )
     lines("")
 
-    # Workspace.
-    lines(_section(ui, "⌂", "Workspace", _C_WORKSPACE))
-    lines(f"   {ui.style(_shorten_path(str(options.workspace_root)), _DIMTXT)}")
+    body.extend(_sidebar_section(ui, "Workspace", p.accent))
+    lines(f"   {ui.style(_shorten_path(_display_workspace_path(Path(options.workspace_root)), 28), muted)}")
+    if git_cache is not None:
+        branch, dirty = git_cache.snapshot()
+        if branch:
+            dirty_plain = f"+{dirty} mod" if dirty else "clean"
+            dirty_part = (
+                f"  {ui.style(dirty_plain, gold)}"
+                if dirty
+                else f"  {ui.style(dirty_plain, emerald)}"
+            )
+            max_branch = max(6, _SIDEBAR_CONTENT_WIDTH - 9 - len(dirty_plain))
+            lines(f"   {ui.style('git:' + _shorten_path(branch, max_branch), sec)}{dirty_part}")
     lines("")
 
-    # Getting-started card — only while no key is configured, OpenCode style.
+    # ── Getting-started card when no key is set ──────────────────────────
     if not key_ok:
-        lines(_section(ui, "◇", "Getting started", _C_CARD))
+        body.extend(_sidebar_section(ui, "Getting started", p.thinking))
         for text in (
-            "Apsara includes free-tier and",
-            "local models so you can start",
-            "quickly.",
-            "",
-            "Connect a provider to use",
-            "other models, including",
-            "Claude, GPT, Gemini etc",
+            "Free & local models are ready.",
+            "Add a provider key for Claude,",
+            "GPT, Gemini, or Groq.",
         ):
-            lines(f"   {ui.style(text, _DIMTXT)}" if text else "")
-        lines("")
-        lines(
-            f"   {ui.style('Connect provider', '1', _C_VALUE)}  "
-            f"{ui.style('/key set', '1', '38;2;140;180;255')}"
-        )
+            lines(f"   {ui.style(text, faint)}")
+        lines(f"   {ui.style('/key set', '1', azure)}  {ui.style('connect key', faint)}")
         lines("")
 
-    # Shortcuts.
-    for cmd, desc in [
-        ("/models", "switch models"),
-        ("/status", "session status"),
-        ("/help", "all commands"),
+    # ── Quick Shortcuts ──────────────────────────────────────────────────
+    rule = pixel_divider(_SIDEBAR_CONTENT_WIDTH - 2, p, bg_hex=p.sidebar, use_color=ui.use_color, ascii_only=plain)
+    lines(f" {rule}")
+    for key_lbl, desc in [
+        ("^K", "command palette"),
+        ("^B", "toggle sidebar"),
+        ("S-Tab", "cycle mode"),
+        ("/theme", "dark / light"),
+        ("/models", "switch model"),
     ]:
-        lines(f"   {ui.style(cmd, '1', '38;2;140;180;255')}  {ui.style(desc, _DIMTXT)}")
-
-    # Footer: brand + version + developer credit.
+        lines(
+            f"   {ui.style(key_lbl.ljust(7), '1', gold)} {ui.style(desc, faint)}"
+        )
     lines("")
-    lines(
-        f" {ui.style('●', '38;2;120;200;150')} "
-        f"{ui.style('Apsara', '1', _C_VALUE)} "
-        f"{ui.style('v' + __version__, _C_MODEL)}"
-    )
-    lines(f"   {ui.style('by Bondeth', _C_WORKSPACE)}")
-    lines("")
-
     return ANSI("\n".join(body))
 
 
@@ -666,67 +768,112 @@ def _activity_lines(ui: TuiConsoleUI) -> list[str]:
     return ui.compose_activity_lines(ui._spinner_tick)
 
 
-def _status_left(ui: TuiConsoleUI, options: Any) -> ANSI:
-    from apsara_cli import __version__
-
-    workspace = Path(options.workspace_root)
+def _status_left(
+    ui: TuiConsoleUI,
+    options: Any,
+    git_cache: Optional[GitStatusCache] = None,
+    *,
+    busy: bool = False,
+    approval_open: bool = False,
+    right_width: int = 44,
+) -> ANSI:
+    p = ui.palette
+    plain = ascii_required()
     columns = ui.terminal_columns()
-    path_width = max(8, min(38, columns - 58))
-    label = _shorten_path(str(workspace), width=path_width)
-    workspace_label = "" if columns < 64 else f"  {ui.style(label, _C_WORKSPACE)}"
-    return ANSI(
-        f"{' ' * _PANEL_GUTTER}{ui.style('apsara', '1', '38;2;210;216;242')} "
-        f"{ui.style('v' + __version__, _DIMTXT)}"
-        f"{workspace_label}"
-    )
+
+    if approval_open:
+        led_hex, status_word = p.warning, "Approval"
+    elif busy:
+        led_hex, status_word = p.thinking, ui.mascot.label()
+    elif ui.mascot.state == "error":
+        led_hex, status_word = p.danger, "Error"
+    else:
+        led_hex, status_word = p.success, "Ready"
+
+    used = 4 + len(status_word)
+    parts = [
+        f"  {pixel_led(led_hex, use_color=ui.use_color, ascii_only=plain)} "
+        f"{ui.style(status_word, '1', fg_ansi(p.ink_secondary))}"
+    ]
+
+    branch, dirty = git_cache.snapshot() if git_cache is not None else (None, 0)
+    if branch and columns >= 66:
+        branch_lbl = _shorten_path(branch, 18)
+        dirty_plain = f" +{dirty}" if dirty else ""
+        branch_plain = f"git:{branch_lbl}{dirty_plain}"
+        if used + 5 + len(branch_plain) + right_width + 4 <= columns:
+            dirty_str = f" {ui.style(f'+{dirty}', '1', fg_ansi(p.accent))}" if dirty else ""
+            parts.append(
+                f"{ui.style('git:', fg_ansi(p.ink_faint))}"
+                f"{ui.style(branch_lbl, fg_ansi(p.ink_secondary))}{dirty_str}"
+            )
+            used += 5 + len(branch_plain)
+
+    remaining_for_path = columns - right_width - used - 9
+    if remaining_for_path >= 12:
+        ws_display = _display_workspace_path(Path(options.workspace_root))
+        path_w = min(30, remaining_for_path)
+        parts.append(ui.style(_shorten_path(ws_display, width=path_w), fg_ansi(p.ink_faint)))
+
+    sep = ui.style("  │  ", fg_ansi(p.border))
+    return ANSI(sep.join(parts) + "  ")
 
 
 def _status_right(ui: TuiConsoleUI, options: Any, current_model: str) -> ANSI:
+    p = ui.palette
     total = ui._context_tokens
     tok = f"{total / 1000:.1f}K" if total >= 1000 else str(total)
     entry = lookup_model(current_model)
     budget = ui._context_budget or (entry.context_window if entry else 0)
     context = format_context_window(budget) if budget else "—"
     mode = turn_mode_word(options).upper()
-    mode_color = {
-        "DRY-RUN": "48;2;112;84;35",
-        "READ-ONLY": "48;2;105;72;38",
-    }.get(mode, "48;2;78;64;122")
+    mode_bg_hex = {
+        "DRY-RUN": p.warning,
+        "READ-ONLY": p.thinking,
+    }.get(mode, p.accent)
+    mode_pill = ui.style(f" {mode} ", "1", fg_ansi(p.accent_ink), bg_ansi(mode_bg_hex))
+
     pct = ""
     if ui._context_budget:
         pct = f" ({min(100, int(ui._context_tokens / ui._context_budget * 100))}% ctx)"
     cost_label = ui.session_cost_label()
-    if ui.terminal_columns() < 64:
+    cols = ui.terminal_columns()
+    palette_chip = keycap("^K", p, use_color=ui.use_color)
+
+    if cols < 64:
+        right = f"{mode_pill}  "
+    elif cols < 100:
         right = (
-            f"{ui.style(f' {mode} ', '1', '38;2;238;232;255', mode_color)}"
-            f"{' ' * _PANEL_GUTTER}"
-        )
-    elif ui.terminal_columns() < 100:
-        right = (
-            f"{ui.style(cost_label, '38;2;130;210;160')}  "
-            f"{ui.style(f' {mode} ', '1', '38;2;238;232;255', mode_color)}"
-            f"{' ' * _PANEL_GUTTER}"
+            f"{ui.style(cost_label, fg_ansi(p.success))}  "
+            f"{palette_chip}  {mode_pill}  "
         )
     else:
         right = (
-            f"{ui.style(f'ctx {tok}/{context}{pct}', _DIMTXT)}  "
-            f"{ui.style(cost_label, '38;2;130;210;160')}  "
-            f"{ui.style(f' {mode} ', '1', '38;2;238;232;255', mode_color)}"
-            f"{' ' * _PANEL_GUTTER}"
+            f"{ui.style(f'ctx {tok}/{context}{pct}', fg_ansi(p.ink_faint))}  "
+            f"{ui.style('│', fg_ansi(p.border))}  "
+            f"{ui.style(cost_label, fg_ansi(p.success))}  "
+            f"{ui.style('│', fg_ansi(p.border))}  "
+            f"{palette_chip}  {mode_pill}  "
         )
     return ANSI(right)
 
 
 def _approval_text(ui: TuiConsoleUI, approval: dict[str, Any]) -> ANSI:
-    """Content for the inline tool-permission card."""
+    """Content for the Desktop-aligned inline tool-permission card."""
+    p = ui.palette
+    action_label = str(approval.get("action") or "").strip()
+    subtitle = (
+        f"Allow Apsara to {action_label}?"
+        if action_label
+        else "Review before allowing."
+    )
     lines: list[str] = [
         (
-            ui.style("◆", "1", "38;2;247;190;90")
-            + " "
-            + ui.style("Permission required", "1", "38;2;247;214;145")
+            ui.style("Permission required", "1", fg_ansi(p.accent))
+            + "  "
+            + ui.style(subtitle, fg_ansi(p.ink_muted))
         ),
-        "",
-        ui.style(str(approval.get("title", "Action requires approval")), "1", _C_VALUE),
+        ui.style(str(approval.get("title", "Action requires approval")), "1", fg_ansi(p.ink)),
     ]
     content = (
         approval.get("full")
@@ -734,51 +881,48 @@ def _approval_text(ui: TuiConsoleUI, approval: dict[str, Any]) -> ANSI:
         else approval.get("preview")
     )
     if content:
-        lines.extend(["", ui.style("Review", "1", "38;2;164;173;196")])
+        lines.append("")
         for raw in str(content).splitlines():
-            if raw.startswith(("+++", "---", "@@")):
-                color = "38;2;140;191;255"
+            if raw.startswith(("+++", "---")):
+                styled = ui.style(raw, fg_ansi(p.ink_faint))
+            elif raw.startswith("@@"):
+                styled = ui.style(raw, fg_ansi(p.diff_hunk))
             elif raw.startswith("+"):
-                color = "38;2;152;224;171"
+                styled = ui.style(raw, fg_ansi(p.diff_add_fg), bg_ansi(p.diff_add_bg))
             elif raw.startswith("-"):
-                color = "38;2;255;168;168"
+                styled = ui.style(raw, fg_ansi(p.diff_del_fg), bg_ansi(p.diff_del_bg))
             else:
-                color = "38;2;205;211;222"
-            lines.append(ui.style("│ ", "38;2;70;82;112") + ui.style(raw, color))
+                styled = ui.style(raw, fg_ansi(p.ink_secondary))
+            lines.append(ui.style("│ ", fg_ansi(p.border_strong)) + styled)
     else:
-        lines.extend(["", ui.style("Review the action above before allowing it.", _DIMTXT)])
+        lines.extend(["", ui.style("Review the action above before allowing it.", fg_ansi(p.ink_faint))])
     return ANSI("\n".join(lines))
 
 
 def _approval_footer(ui: TuiConsoleUI, approval: dict[str, Any]) -> ANSI:
+    p = ui.palette
     allow_always = approval.get("allow_always", not approval.get("is_trust"))
     has_full_diff = approval.get("full") and approval.get("full") != approval.get("preview")
     width = ui.content_width()
     if width < 60:
-        # Account for the outer/card gutters so the deny key cannot be
-        # clipped off-screen on narrow terminals.
         available = max(8, width - 12)
         if available < 20:
             hints = [
-                ui.style("↵", "1", "38;2;130;210;160") + " allow",
-                ui.style("n", "1", "38;2;225;125;115") + " deny",
+                ui.style("↵", "1", fg_ansi(p.accent)) + " allow",
+                ui.style("n", "1", fg_ansi(p.danger)) + " deny",
             ]
             visible_length = len("↵ allow · n deny")
         else:
             hints = [
-                ui.style("enter", "1", "38;2;130;210;160") + " allow",
-                ui.style("n", "1", "38;2;225;125;115") + " deny",
+                ui.style("enter", "1", fg_ansi(p.accent)) + " allow",
+                ui.style("n", "1", fg_ansi(p.danger)) + " deny",
             ]
             visible_length = len("enter allow · n deny")
         optional: list[tuple[str, str]] = []
         if allow_always:
-            optional.append(
-                (ui.style("a", "1", "38;2;120;165;235") + " always", "a always")
-            )
+            optional.append((ui.style("a", "1", fg_ansi(p.thinking)) + " always", "a always"))
         if has_full_diff:
-            optional.append(
-                (ui.style("v", "1", "38;2;190;150;250") + " diff", "v diff")
-            )
+            optional.append((ui.style("v", "1", fg_ansi(p.ink_secondary)) + " diff", "v diff"))
         for styled_hint, visible_hint in optional:
             candidate_length = visible_length + len(" · ") + len(visible_hint)
             if candidate_length <= available:
@@ -787,30 +931,31 @@ def _approval_footer(ui: TuiConsoleUI, approval: dict[str, Any]) -> ANSI:
         return ANSI(" · ".join(hints))
 
     hints = [
-        ui.style(" enter ", "1", "38;2;18;24;20", "48;2;130;210;160")
-        + ui.style(" allow once", "38;2;170;224;188"),
-        ui.style(" n/esc ", "1", "38;2;30;18;18", "48;2;225;125;115")
-        + ui.style(" deny", "38;2;242;172;164"),
+        ui.style(" enter ", "1", fg_ansi(p.accent_ink), bg_ansi(p.accent))
+        + ui.style(" allow once", fg_ansi(p.ink)),
+        ui.style(" n/esc ", "1", fg_ansi(p.accent_ink), bg_ansi(p.danger))
+        + ui.style(" deny", fg_ansi(p.danger)),
     ]
     if allow_always:
         hints.append(
-            ui.style(" a ", "1", "38;2;15;21;32", "48;2;120;165;235")
-            + ui.style(" always allow", "38;2;166;198;246")
+            ui.style(" a ", "1", fg_ansi(p.accent_ink), bg_ansi(p.thinking))
+            + ui.style(" always allow", fg_ansi(p.thinking))
         )
     if has_full_diff:
         label = "preview" if approval.get("show_full") else "full diff"
-        hints.append(ui.style("v", "1", "38;2;190;150;250") + ui.dim(f" {label}"))
+        hints.append(ui.style("v", "1", fg_ansi(p.accent)) + ui.dim(f" {label}"))
     hints.append(ui.dim("↑↓ scroll"))
     return ANSI("  ".join(hints))
 
 
 def _restore_history(ui: TuiConsoleUI, history: list[dict[str, Any]]) -> None:
     """Restore user and final-assistant messages without exposing tool internals."""
+    p = ui.palette
     turns = sum(1 for message in history if message.get("role") == "user")
     ui.lines.extend([
         "",
-        f"  {ui.style('↺', '38;2;130;210;160')} "
-        f"{ui.style(f'Resumed {turns} prior turn' + ('s' if turns != 1 else ''), '1', _C_VALUE)}",
+        f"  {ui.style('↺', fg_ansi(p.success))} "
+        f"{ui.style(f'Resumed {turns} prior turn' + ('s' if turns != 1 else ''), '1', fg_ansi(p.ink))}",
         f"  {ui.dim('Saved conversation restored below')}",
     ])
     for message in history:
@@ -839,19 +984,49 @@ def _refresh_context_usage(
     ui.set_context_usage(tokens, input_token_budget(model))
 
 
+def _cycle_execution_mode(options: Any) -> str:
+    """Cycle ``Build -> Read-only -> Dry-run -> Build`` live in the TUI."""
+    if not options.read_only and not options.dry_run:
+        options.read_only = True
+        options.dry_run = False
+        return "Read-only"
+    if options.read_only and not options.dry_run:
+        options.read_only = False
+        options.dry_run = True
+        return "Dry-run"
+    options.read_only = False
+    options.dry_run = False
+    return "Build"
+
+
+def _set_execution_mode(options: Any, mode_key: str) -> str:
+    if mode_key == "read_only":
+        options.read_only = True
+        options.dry_run = False
+        return "Read-only"
+    if mode_key == "dry_run":
+        options.read_only = False
+        options.dry_run = True
+        return "Dry-run"
+    options.read_only = False
+    options.dry_run = False
+    return "Build"
+
+
 async def tui_loop(args: object, config: object) -> int:
     options = resolve_runtime_options(args, config.defaults)
 
     from apsara_cli.cli.chat import _load_stored_keys
     _load_stored_keys()
 
-    theme = Theme()
-    config_theme = getattr(config, "theme", None)
-    if config_theme is not None:
-        config_theme.apply_to(theme)
-
+    theme = build_ui_theme(args, config)
     ui = TuiConsoleUI(use_color=options.use_color, auto_approve=options.auto_approve, theme=theme)
     ui.mascot.configure(config.ui)
+
+    style_ref = [build_tui_style(ui.palette)]
+    ui.on_theme_change(lambda: style_ref.__setitem__(0, build_tui_style(ui.palette)))
+
+    git_cache = GitStatusCache(Path(options.workspace_root))
 
     history: list[dict[str, Any]] = []
     if not options.stateless:
@@ -860,29 +1035,27 @@ async def tui_loop(args: object, config: object) -> int:
     _refresh_context_usage(ui, history, options.model)
     session_label = sanitize_session_name(options.session) if not options.stateless else "stateless"
 
-    # First run (nothing to resume) opens on the OpenCode-style welcome
-    # screen: centered logo with the message box directly below it. The
-    # split chat/sidebar layout takes over on the first submission.
-    state = {"model": options.model, "welcome": not history, "busy": False}
-    # The classic split-pane layout keeps details visible by default. The
-    # responsive renderer collapses it only when the conversation would be
-    # starved, and Ctrl+B remains available as an explicit override.
+    state: dict[str, Any] = {
+        "model": options.model,
+        "welcome": not history,
+        "busy": False,
+    }
     turn_controller = TurnController()
     sidebar_state = {"visible": ui.sidebar_visible}
     ui.sidebar_visible = sidebar_state["visible"]
 
-    # /models runs as a native centered overlay. An asyncio.Future bridges the
-    # background submission coroutine to the application's key bindings.
+    # ── Modal overlays: /models picker + Desktop-grade Ctrl+K Command Palette ──
     picker: dict[str, Any] = {
         "active": False, "rows": [], "selectable": [],
         "selected": 0, "future": None, "filter": "",
     }
     picker_active = Condition(lambda: picker["active"])
 
-    # Inline key entry (when a picked model has no key): a masked prompt in
-    # the chat pane — NOT getpass/run_in_terminal, which would suspend the
-    # whole TUI onto a bare terminal screen. mode is None | "key" | "yesno";
-    # a Future bridges the async switch coroutine to the key-press bindings.
+    palette_modal: dict[str, Any] = {
+        "active": False, "query": "", "selected": 0, "items": [],
+    }
+    palette_active = Condition(lambda: palette_modal["active"])
+
     keyprompt: dict[str, Any] = {"mode": None, "future": None}
     kp_key = Condition(lambda: keyprompt["mode"] == "key")
     kp_yesno = Condition(lambda: keyprompt["mode"] == "yesno")
@@ -900,22 +1073,18 @@ async def tui_loop(args: object, config: object) -> int:
         "action": "",
     }
     approval_active = Condition(lambda: approval["active"])
+    any_modal = picker_active | palette_active | approval_active
 
-    from apsara_cli.cli.banner import banner_taglines, welcome_art
     subtitle, _ = banner_taglines(config)
+    topography_enabled = getattr(config.ui, "welcome_topography", None) is not False
 
-    # ── Layout ─────────────────────────────────────────────────────────────
-
-    # Sidebar session subtitle: 'resumed · <ts>' or 'new · <ts>', OpenCode's
-    # 'New session – <timestamp>' equivalent.
     session_started = (
-        ("resumed · " if history else "new · ") + datetime.now().strftime("%Y-%m-%d %H:%M")
+        ("resumed · " if history else "new · ") + datetime.now().strftime("%m-%d %H:%M")
     )
 
+    # ── Transcript & Sidebar windows ──────────────────────────────────────
+
     def _chat_cursor_position() -> Point:
-        # The Window clamps its scroll to keep this 'cursor' visible on every
-        # render — so pointing it at the last line implements follow-bottom,
-        # pointing it at the current scroll row freezes manual browsing, and
         activity = _activity_lines(ui)
         total = len(ui.rendered_lines()) + (1 + len(activity) if activity else 0)
         if follow["on"]:
@@ -925,15 +1094,20 @@ async def tui_loop(args: object, config: object) -> int:
     chat_control = _ScrollTextControl(
         lambda: _chat_text(ui), focusable=False, get_cursor_position=_chat_cursor_position
     )
-    chat_window = Window(content=chat_control, wrap_lines=True, always_hide_cursor=True)
+    chat_window = Window(
+        content=chat_control,
+        wrap_lines=True,
+        always_hide_cursor=True,
+        style="class:surface",
+    )
 
     def _sidebar_cursor_position() -> Point:
-        # Keep Prompt Toolkit from snapping a mouse-scrolled sidebar back to
-        # its logical cursor at row zero on the next render.
         return Point(x=0, y=max(sidebar_window.vertical_scroll, 0))
 
     sidebar_control = _ScrollTextControl(
-        lambda: _sidebar_text(ui, options, state["model"], session_label, history, session_started),
+        lambda: _sidebar_text(
+            ui, options, state["model"], session_label, history, session_started, git_cache
+        ),
         focusable=False,
         get_cursor_position=_sidebar_cursor_position,
     )
@@ -944,42 +1118,75 @@ async def tui_loop(args: object, config: object) -> int:
         always_hide_cursor=True,
         style="class:sidebar",
     )
-
     sidebar_shell = VSplit([
         Window(width=_PANEL_GUTTER, char=" ", style="class:sidebar"),
         sidebar_window,
         Window(width=_PANEL_GUTTER, char=" ", style="class:sidebar"),
     ], width=_SIDEBAR_TOTAL_WIDTH, style="class:sidebar")
 
+    # ── Bottom Status Strip (Zed / Desktop WorkspaceStatusBar) ────────────
+
+    status_rule = Window(
+        height=1,
+        char="─",
+        style="class:statusbar-rule",
+    )
+    def _status_right_width() -> int:
+        from prompt_toolkit.formatted_text import fragment_list_to_text, to_formatted_text
+        return len(fragment_list_to_text(to_formatted_text(_status_right(ui, options, state["model"]))))
+
     status_content = VSplit([
-        Window(content=FormattedTextControl(lambda: _status_left(ui, options)), height=1),
+        Window(
+            content=FormattedTextControl(
+                lambda: _status_left(
+                    ui,
+                    options,
+                    git_cache,
+                    busy=state["busy"],
+                    approval_open=approval["active"],
+                    right_width=_status_right_width(),
+                )
+            ),
+            height=1,
+            style="class:statusbar",
+        ),
         Window(
             content=FormattedTextControl(lambda: _status_right(ui, options, state["model"])),
             height=1,
             align=WindowAlign.RIGHT,
             dont_extend_width=True,
+            style="class:statusbar",
         ),
     ], height=1, style="class:statusbar")
-    status_bar = status_content
+    status_bar = HSplit([status_rule, status_content], height=2, style="class:statusbar")
+
+    # ── Input buffer with @file + /command autocomplete ───────────────────
 
     history_dir = Path.home() / ".apsara"
     history_dir.mkdir(parents=True, exist_ok=True)
     input_buffer = Buffer(
-        completer=SlashCompleter(),
+        completer=SlashCompleter(workspace_root=Path(options.workspace_root)),
         auto_suggest=AutoSuggestFromHistory(),
         history=FileHistory(str(history_dir / "input_history")),
         multiline=True,
     )
-    # ── Typing box (shared builder for the welcome and chat layouts) ──────
-    _placeholder = _PlaceholderProcessor("Describe a coding task…")
 
-    def _make_input_box(input_height, width=None):
+    def _placeholder_text() -> str:
+        if options.dry_run:
+            return "Describe a task to preview in dry-run mode…"
+        if options.read_only:
+            return "Ask about the codebase in read-only mode… (@file to mention)"
+        return "Describe a coding task… (@file to mention, / for commands)"
+
+    _placeholder = _PlaceholderProcessor(_placeholder_text)
+
+    # ── Elevated Solid Composer Card (zero broken vertical dashes) ───────
+
+    def _make_framed_composer(input_height, width=None):
         control_window = Window(
             content=BufferControl(
                 buffer=input_buffer,
                 input_processors=[
-                    # Mask characters while entering an API key; hide the
-                    # regular placeholder during any key prompt.
                     ConditionalProcessor(PasswordProcessor(), kp_key),
                     ConditionalProcessor(_placeholder, ~kp_any),
                 ],
@@ -988,45 +1195,71 @@ async def tui_loop(args: object, config: object) -> int:
             dont_extend_height=True,
             style="class:composer",
         )
-        mode_window = Window(
-            content=FormattedTextControl(
-                lambda: ANSI(build_mode_line(ui, options, state["model"])), focusable=False
-            ),
-            height=1,
-        )
-        def _row(content, height) -> VSplit:
-            return VSplit([
-                Window(width=1, char="▌", style="class:accent"),
-                Window(width=_PANEL_GUTTER, char=" "),
-                content,
-                Window(width=_PANEL_GUTTER, char=" "),
-            ], height=height)
 
-        padding_row = lambda: _row(Window(char=" "), 1)
+        def _accent_style() -> str:
+            return "class:composeraccent-busy" if state["busy"] else "class:composeraccent"
+
+        def _panel_w() -> int:
+            return width().preferred if callable(width) else max(16, ui.content_width() - 5)
+
+        def _composer_footer_left() -> ANSI:
+            return ANSI(build_mode_line(ui, options, state["model"]))
+
+        def _composer_footer_right() -> ANSI:
+            p = ui.palette
+            if state["busy"]:
+                return ANSI(ui.style(" esc stop ", "1", fg_ansi(p.accent_ink), bg_ansi(p.danger)))
+            if _panel_w() < 46:
+                return ANSI(ui.style(" Send ", "1", fg_ansi(p.accent_ink), bg_ansi(p.accent)))
+            return ANSI(ui.style("  Send  ", "1", fg_ansi(p.accent_ink), bg_ansi(p.accent)))
+
+        def _card_row(content, height) -> VSplit:
+            return VSplit([
+                Window(width=1, char="▌", style=_accent_style),
+                Window(width=2, char=" ", style="class:composer"),
+                content,
+                Window(width=2, char=" ", style="class:composer"),
+            ], height=height, style="class:composer")
 
         def _input_rows() -> Dimension:
-            panel_width = width().preferred if callable(width) else ui.content_width() - 5
-            text_width = max(1, panel_width - 1 - 2 * _PANEL_GUTTER)
+            text_width = max(1, _panel_w() - 5)
             preferred = control_window.preferred_height(text_width, 6).preferred
-            return Dimension.exact(max(1, preferred))
+            max_allowed = max(1, ui.terminal_rows() - 10)
+            clamped = max(1, min(preferred, max_allowed))
+            return Dimension(min=1, preferred=clamped, max=clamped)
 
+        footer_row = VSplit([
+            Window(
+                content=FormattedTextControl(_composer_footer_left, focusable=False),
+                height=1,
+                style="class:composer",
+            ),
+            Window(
+                content=FormattedTextControl(_composer_footer_right, focusable=False),
+                height=1,
+                align=WindowAlign.RIGHT,
+                dont_extend_width=True,
+                style="class:composer",
+            ),
+        ], height=1, style="class:composer")
+
+        show_composer_pad = Condition(lambda: ui.terminal_rows() >= 14)
         box = HSplit([
-            padding_row(),
-            _row(control_window, _input_rows),
-            padding_row(),
-            _row(mode_window, 1),
-            padding_row(),
+            ConditionalContainer(_card_row(Window(char=" ", style="class:composer"), 1), filter=show_composer_pad),
+            _card_row(control_window, _input_rows),
+            ConditionalContainer(_card_row(Window(char=" ", style="class:composer"), 1), filter=show_composer_pad),
+            _card_row(footer_row, 1),
+            _card_row(Window(char=" ", style="class:composer"), 1),
         ], width=width, style="class:composer")
         return box, control_window
 
-    chat_box, chat_input_window = _make_input_box(Dimension(min=1, preferred=1, max=6))
+    chat_box, chat_input_window = _make_framed_composer(Dimension(min=1, preferred=1, max=6))
 
-    # Permission requests stay in the conversation flow. Keeping this card
-    # inside the left transcript pane preserves the user's context and the
-    # workspace sidebar while the agent worker waits for a decision.
+    # ── Inline Desktop-Aligned Approval Card ─────────────────────────────
+
     approval_window = Window(
         content=FormattedTextControl(lambda: _approval_text(ui, approval), focusable=False),
-        height=Dimension(min=4, preferred=7, max=11),
+        height=Dimension(min=2, preferred=9, max=12),
         wrap_lines=True,
         always_hide_cursor=True,
         style="class:approval",
@@ -1036,78 +1269,166 @@ async def tui_loop(args: object, config: object) -> int:
         height=1,
         style="class:approval",
     )
+
+    def _approval_card_height() -> Dimension:
+        h = max(6, min(13, ui.terminal_rows() - 10))
+        return Dimension(min=min(5, h), preferred=h, max=h)
+
     approval_card = VSplit([
-            Window(width=1, char="▌", style="class:approvalaccent"),
-            Window(width=3, char=" ", style="class:approval"),
-            HSplit([
+        Window(width=1, char="▌", style="class:approvalaccent"),
+        Window(width=2, char=" ", style="class:approval"),
+        HSplit([
+            ConditionalContainer(
                 Window(height=1, char=" ", style="class:approval"),
-                approval_window,
+                filter=Condition(lambda: ui.terminal_rows() >= 20),
+            ),
+            approval_window,
+            ConditionalContainer(
                 Window(height=1, char=" ", style="class:approval"),
-                approval_footer_window,
+                filter=Condition(lambda: ui.terminal_rows() >= 18),
+            ),
+            approval_footer_window,
+            ConditionalContainer(
                 Window(height=1, char=" ", style="class:approval"),
-            ], style="class:approval"),
-            Window(width=3, char=" ", style="class:approval"),
-        ],
-        height=Dimension.exact(11),
-        style="class:approval",
-    )
+                filter=Condition(lambda: ui.terminal_rows() >= 20),
+            ),
+        ], style="class:approval"),
+        Window(width=2, char=" ", style="class:approval"),
+    ], height=_approval_card_height, style="class:approval")
+
     approval_inline = ConditionalContainer(
         content=VSplit([
-            Window(width=2, char=" "),
+            Window(width=2, char=" ", style="class:surface"),
             approval_card,
-            Window(width=3, char=" "),
-        ], height=Dimension.exact(11)),
+            Window(width=3, char=" ", style="class:surface"),
+        ], height=_approval_card_height, style="class:surface"),
         filter=approval_active,
     )
 
-    # The composer belongs to the conversation pane. The sidebar continues
-    # alongside it down to the shared status strip, like the supplied reference.
-    def _chat_heading() -> ANSI:
+    # ── Top Session Header Bar (Desktop _TopWindowBar) ────────────────────
+
+    def _chat_top_pills() -> tuple[str, int]:
+        p = ui.palette
+        plain = ascii_required()
+        parts: list[str] = []
+        plain_len = 0
+        branch, dirty = git_cache.snapshot()
+        if branch and ui.content_width() >= 72:
+            b_lbl = _shorten_path(branch, 16)
+            d_part = f" +{dirty}" if dirty else ""
+            txt_plain = f"{b_lbl}{d_part}"
+            parts.append(
+                ui.style(b_lbl, fg_ansi(p.ink_muted))
+                + (ui.style(d_part, "1", fg_ansi(p.accent)) if dirty else "")
+            )
+            plain_len += len(txt_plain)
+        if ui.content_width() >= 54:
+            ws_name = _shorten_path(Path(options.workspace_root).name or str(options.workspace_root), 18)
+            led = pixel_led(p.success, use_color=ui.use_color, ascii_only=plain)
+            parts.append(f"{led} {ui.style(ws_name, fg_ansi(p.ink_secondary))}")
+            plain_len += 2 + len(ws_name)
+        if not parts:
+            return "", 0
+        sep_plain = "   ·   "
+        sep_styled = ui.style("  ·  ", fg_ansi(p.border_strong))
+        plain_len += (len(parts) - 1) * 5 + 3
+        return sep_styled.join(parts) + "   ", plain_len
+
+    def _chat_top_left() -> ANSI:
         from rich.text import Text
-        title = next((str(m.get("content", "")).split("\n")[0]
-                      for m in history if m.get("role") == "user"), "New session")
+
+        p = ui.palette
+        title = next(
+            (str(m.get("content", "")).split("\n")[0] for m in history if m.get("role") == "user"),
+            "New session",
+        )
+        _, right_len = _chat_top_pills()
+        max_w = max(8, ui.content_width() - right_len - 8)
         heading = Text(title)
-        heading.truncate(max(1, ui.content_width() - 8), overflow="ellipsis")
-        return ANSI(f"  {ui.style('✦', '1', '38;2;190;150;250')} "
-                    f"{ui.style(heading.plain, '1', '38;2;225;230;242')}")
+        heading.truncate(max_w, overflow="ellipsis")
+        return ANSI(f"  {ui.style(heading.plain, '1', fg_ansi(p.ink))}")
+
+    def _chat_top_right() -> ANSI:
+        rendered, _ = _chat_top_pills()
+        return ANSI(rendered)
+
+    def _chat_top_divider() -> ANSI:
+        p = ui.palette
+        w = max(8, ui.content_width() - 5)
+        rule = pixel_divider(w, p, bg_hex=p.canvas, use_color=ui.use_color, ascii_only=ascii_required())
+        return ANSI(f"  {rule}")
 
     def _composer_hints() -> ANSI:
-        left = (
-            ui.style("● working", "38;2;247;200;100") + ui.dim(" · esc interrupt")
-            if state["busy"] else ui.style("enter", "38;2;140;180;255") + ui.dim(" send")
-        )
-        right = ui.style("ctrl+p", "38;2;190;150;250") + ui.dim(" commands")
-        if ui.content_width() >= 70:
-            right = ui.style("ctrl+b", "38;2;130;210;160") + ui.dim(" details   ") + right
-        return ANSI(left + "   " + right)
+        p = ui.palette
+        if state["busy"]:
+            left = (
+                f"{pixel_led(p.thinking, use_color=ui.use_color, ascii_only=ascii_required())} "
+                f"{ui.style('working', '1', fg_ansi(p.thinking))} "
+                f"{ui.dim('· ctrl+c cancel')}"
+            )
+        else:
+            left = (
+                f"{ui.style('enter', '1', fg_ansi(p.accent))} {ui.dim('send')}   "
+                f"{ui.style('S-Tab', '1', fg_ansi(p.thinking))} {ui.dim('mode')}"
+            )
+            if ui.content_width() >= 66:
+                left += f"   {ui.style('@', '1', fg_ansi(p.thinking))}{ui.dim('file')}"
+
+        right_parts = [f"{ui.style('^K', '1', fg_ansi(p.accent))} {ui.dim('palette')}"]
+        if ui.content_width() >= 68:
+            right_parts.insert(0, f"{ui.style('^B', '1', fg_ansi(p.success))} {ui.dim('sidebar')}")
+        return ANSI(left + "   " + "   ".join(right_parts))
 
     def _transcript_container():
+        top_header = VSplit([
+            Window(FormattedTextControl(_chat_top_left, focusable=False), height=1, style="class:topbar"),
+            Window(
+                FormattedTextControl(_chat_top_right, focusable=False),
+                height=1,
+                align=WindowAlign.RIGHT,
+                dont_extend_width=True,
+                style="class:topbar",
+            ),
+        ], height=1, style="class:topbar")
+
+        show_chat_pad = Condition(lambda: ui.terminal_rows() >= 18)
+        show_chat_hints = Condition(lambda: ui.terminal_rows() >= 16)
         conversation = HSplit([
-            Window(height=1, char=" "),
-            Window(FormattedTextControl(_chat_heading), height=1),
-            Window(height=1, char=" "),
+            ConditionalContainer(Window(height=1, char=" ", style="class:surface"), filter=show_chat_pad),
+            top_header,
+            ConditionalContainer(
+                Window(FormattedTextControl(_chat_top_divider, focusable=False), height=1, style="class:surface"),
+                filter=show_chat_hints,
+            ),
             chat_window,
             approval_inline,
-            Window(height=1, char=" "),
-            VSplit([Window(width=2), chat_box, Window(width=3)]),
-            VSplit([Window(width=2), Window(FormattedTextControl(_composer_hints), height=1),
-                    Window(width=3)], height=1),
-            Window(height=1, char=" "),
-        ])
+            ConditionalContainer(Window(height=1, char=" ", style="class:surface"), filter=show_chat_pad),
+            VSplit([Window(width=2, style="class:surface"), chat_box, Window(width=3, style="class:surface")], style="class:surface"),
+            ConditionalContainer(
+                VSplit([
+                    Window(width=2, style="class:surface"),
+                    Window(FormattedTextControl(_composer_hints, focusable=False), height=1, style="class:surface"),
+                    Window(width=3, style="class:surface"),
+                ], height=1, style="class:surface"),
+                filter=show_chat_hints,
+            ),
+            ConditionalContainer(Window(height=1, char=" ", style="class:surface"), filter=show_chat_pad),
+        ], style="class:surface")
+
         if sidebar_state["visible"] and ui.sidebar_is_rendered():
             return VSplit([
                 conversation,
                 Window(width=1, char="│", style="class:sep"),
                 sidebar_shell,
-            ])
+            ], style="class:surface")
         return conversation
 
     chat_root = HSplit([
         DynamicContainer(_transcript_container),
         status_bar,
-    ])
+    ], style="class:surface")
 
-    # ── Welcome layout ────────────────────────────────────────────────────
+    # ── Full Desktop Fusion Welcome Layout ────────────────────────────────
     from apsara_cli import __version__
 
     def welcome_illustration() -> tuple[int, tuple[str, ...]]:
@@ -1115,108 +1436,352 @@ async def tui_loop(args: object, config: object) -> int:
         return welcome_art(ui, width, ui.terminal_rows(), angkor=True)
 
     def welcome_width() -> Dimension:
+        cols = max(1, ui.terminal_columns())
         illustration_width, _ = welcome_illustration()
-        width = illustration_width if illustration_width >= 56 else _welcome_panel_width(ui.terminal_columns())
-        return Dimension.exact(width)
+        width = illustration_width if illustration_width >= 56 else _welcome_panel_width(cols)
+        width = max(1, min(width, cols))
+        return Dimension(min=min(12, width), preferred=width, max=width)
 
-    show_illustration = Condition(lambda: bool(welcome_illustration()[1]))
-    welcome_box, welcome_input_window = _make_input_box(
+    def _welcome_layout_flags() -> dict[str, bool]:
+        """Compute strictly viewport-safe Welcome tiers so 'window too small' never triggers."""
+        rows = ui.terminal_rows()
+        panel_w = welcome_width().preferred
+        art_rows = len(welcome_illustration()[1])
+        has_notice = _has_welcome_notice()
+        notice_h = (2 if panel_w < 64 else 1) if has_notice else 0
+        # Base essentials: header(1) + composer(5 if rows>=14 else 3) + bar(2 if rows>=13 else 1)
+        composer_h = 5 if rows >= 14 else 3
+        bar_h = 2 if rows >= 13 else 1
+        used = 1 + composer_h + bar_h + notice_h
+
+        # Tiered optional rows allocated strictly within remaining vertical budget
+        budget = max(0, rows - used)
+
+        def take(need: int, cond: bool = True) -> bool:
+            nonlocal budget
+            if cond and budget >= need:
+                budget -= need
+                return True
+            return False
+
+        show_art = take(art_rows, art_rows > 0)
+        show_rule = take(1, rows >= 13)
+        show_greeting = take(1, rows >= 14)
+        show_hints = take(1, rows >= 16)
+        show_art_gap = take(1, show_art and budget >= 2)
+        show_greeting_gap = take(1, show_greeting and budget >= 2)
+        show_hints_gap = take(1, show_hints and budget >= 2)
+
+        return {
+            "art": show_art,
+            "art_gap": show_art_gap,
+            "rule": show_rule,
+            "greeting": show_greeting,
+            "greeting_gap": show_greeting_gap,
+            "hints": show_hints,
+            "hints_gap": show_hints_gap,
+            "bar_rule": rows >= 13,
+            "notice": has_notice,
+        }
+
+    show_illustration = Condition(lambda: _welcome_layout_flags()["art"])
+
+    welcome_box, welcome_input_window = _make_framed_composer(
         Dimension(min=1, preferred=1, max=4), width=welcome_width
     )
     welcome_title = config.ui.welcome_title or "Apsara Agentic"
-    title_window = Window(
-        FormattedTextControl(ANSI(ui.style(welcome_title, "1", "38;2;250;216;143")), focusable=False),
-        wrap_lines=True,
-        dont_extend_height=True,
-    )
-    subtitle_window = Window(
-        FormattedTextControl(ANSI(ui.style(subtitle, "38;2;168;172;185")), focusable=False),
-        wrap_lines=True,
-        dont_extend_height=True,
-    )
 
-    hint_key = ("1", "38;2;140;180;255")
-    hints_window = Window(
-        FormattedTextControl(ANSI(
-            f"{ui.style('/', *hint_key)} {ui.style('commands', _DIMTXT)}   "
-            f"{ui.style('ctrl+p', *hint_key)} {ui.style('palette', _DIMTXT)}   "
-            f"{ui.style('↑↓', *hint_key)} {ui.style('history', _DIMTXT)}"
-        ), focusable=False),
+    def _welcome_header_left() -> ANSI:
+        p = ui.palette
+        if config.ui.welcome_title:
+            return ANSI(ui.style(welcome_title, "1", fg_ansi(p.accent)))
+        return ANSI(brand_wordmark(ui))
+
+    def _welcome_header_right() -> ANSI:
+        p = ui.palette
+        return ANSI(ui.style(p.name, fg_ansi(p.ink_faint)))
+
+    welcome_header = VSplit([
+        Window(FormattedTextControl(_welcome_header_left, focusable=False), height=1, style="class:surface"),
+        Window(
+            FormattedTextControl(_welcome_header_right, focusable=False),
+            height=1,
+            align=WindowAlign.RIGHT,
+            dont_extend_width=True,
+            style="class:surface",
+        ),
+    ], height=1, style="class:surface")
+
+    def _scene_rule_text() -> ANSI:
+        p = ui.palette
+        return ANSI(
+            pixel_divider(
+                welcome_width().preferred,
+                p,
+                bg_hex=p.canvas,
+                use_color=ui.use_color,
+                ascii_only=ascii_required(),
+            )
+        )
+
+    scene_rule = Window(
+        FormattedTextControl(_scene_rule_text, focusable=False),
         height=1,
+        style="class:surface",
     )
-
-    entry = lookup_model(options.model)
-    notice = ""
-    if entry and entry.tier == "paid":
-        notice = f"Paid model · {model_price_label(options.model)} · funded {entry.provider} account required"
-    elif entry and entry.tier != "local" and not is_key_available(entry):
-        notice = "You’ll be prompted for a provider key on first use."
 
     illustration_window = Window(
         FormattedTextControl(lambda: ANSI("\n".join(welcome_illustration()[1])), focusable=False),
         height=lambda: len(welcome_illustration()[1]),
         align=WindowAlign.CENTER,
+        style="class:surface",
     )
-    scene_rule = Window(
-        FormattedTextControl(lambda: ANSI(ui.style(
-            "─" * welcome_width().preferred, "38;2;66;76;103"
-        )), focusable=False),
+
+    def _greeting_text() -> ANSI:
+        p = ui.palette
+        greeting = time_of_day_greeting()
+        return ANSI(
+            f"{ui.style(greeting, '1', fg_ansi(p.ink))}  "
+            f"{ui.style('·', fg_ansi(p.border_strong))}  "
+            f"{ui.style(subtitle, fg_ansi(p.ink_muted))}"
+        )
+
+    greeting_window = Window(
+        FormattedTextControl(_greeting_text, focusable=False),
         height=1,
+        align=WindowAlign.CENTER,
+        style="class:surface",
     )
+
+    def _welcome_hints_text() -> ANSI:
+        p = ui.palette
+        w = welcome_width().preferred
+        other_theme = "light" if p.mode == "dark" else "dark"
+        items = [
+            ("S-Tab", "mode"),
+            ("/", "commands"),
+            ("@", "files"),
+            ("^K", "palette"),
+            ("/theme", other_theme),
+        ]
+        if w < 64:
+            items = [("S-Tab", "mode"), ("/", "commands"), ("^K", "palette"), ("/theme", other_theme)]
+        parts = [
+            f"{ui.style(k, '1', fg_ansi(p.ink_secondary))} {ui.style(lbl, fg_ansi(p.ink_faint))}"
+            for k, lbl in items
+        ]
+        sep = ui.style(" · ", fg_ansi(p.border_strong))
+        return ANSI(sep.join(parts))
+
+    hints_window = Window(
+        FormattedTextControl(_welcome_hints_text, focusable=False),
+        height=1,
+        align=WindowAlign.CENTER,
+        style="class:surface",
+    )
+
+    def _welcome_notice_text() -> ANSI:
+        p = ui.palette
+        entry = lookup_model(state["model"])
+        notice = ""
+        if entry and entry.tier == "paid":
+            notice = f"Paid model · {model_price_label(state['model'])} · funded {entry.provider} account required"
+        elif entry and entry.tier != "local" and not is_key_available(entry):
+            notice = "You’ll be prompted for a provider key securely on first use."
+        return ANSI(ui.style(notice, fg_ansi(p.warning)) if notice else "")
+
+    def _has_welcome_notice() -> bool:
+        entry = lookup_model(state["model"])
+        if not entry:
+            return False
+        return entry.tier == "paid" or (entry.tier != "local" and not is_key_available(entry))
+
     welcome_panel = HSplit([
-        title_window,
-        ConditionalContainer(scene_rule, filter=show_illustration),
+        welcome_header,
+        ConditionalContainer(scene_rule, filter=Condition(lambda: _welcome_layout_flags()["rule"])),
         ConditionalContainer(illustration_window, filter=show_illustration),
-        ConditionalContainer(Window(height=1, char=" "), filter=show_illustration),
-        subtitle_window,
-        Window(height=1, char=" "),
+        ConditionalContainer(
+            Window(height=1, char=" ", style="class:surface"),
+            filter=Condition(lambda: _welcome_layout_flags()["art_gap"]),
+        ),
+        ConditionalContainer(greeting_window, filter=Condition(lambda: _welcome_layout_flags()["greeting"])),
+        ConditionalContainer(
+            Window(height=1, char=" ", style="class:surface"),
+            filter=Condition(lambda: _welcome_layout_flags()["greeting_gap"]),
+        ),
         welcome_box,
-        Window(height=1, char=" "),
-        hints_window,
+        ConditionalContainer(
+            Window(height=1, char=" ", style="class:surface"),
+            filter=Condition(lambda: _welcome_layout_flags()["hints_gap"]),
+        ),
+        ConditionalContainer(hints_window, filter=Condition(lambda: _welcome_layout_flags()["hints"])),
         ConditionalContainer(
             Window(
-                FormattedTextControl(ANSI(ui.style(notice, "38;2;240;190;110")), focusable=False),
+                FormattedTextControl(_welcome_notice_text, focusable=False),
                 wrap_lines=True,
                 dont_extend_height=True,
+                align=WindowAlign.CENTER,
+                style="class:surface",
             ),
-            filter=Condition(lambda: bool(notice)),
+            filter=Condition(_has_welcome_notice),
         ),
-    ], width=welcome_width)
+    ], width=welcome_width, style="class:surface")
 
-    home = Path.home()
-    workspace = Path(options.workspace_root)
-    workspace_label = str(workspace)
-    if workspace.is_relative_to(home):
-        workspace_label = str(Path("~") / workspace.relative_to(home))
+    # ── Optional Ambient Topography Margins (off by default for serene focus) ──
+
+    def _topo_enabled() -> bool:
+        return (
+            topography_enabled
+            and ui.use_color
+            and not ascii_required()
+            and ui.terminal_columns() >= 86
+            and ui.terminal_rows() >= 26
+        )
+
+    def _topo_metrics() -> tuple[int, int, int, int, int, int]:
+        cols = ui.terminal_columns()
+        rows = ui.terminal_rows()
+        panel_w = welcome_width().preferred
+        left_w = max(0, (cols - panel_w) // 2)
+        right_w = max(0, cols - panel_w - left_w)
+        flags = _welcome_layout_flags()
+        art_rows = len(welcome_illustration()[1]) if flags["art"] else 0
+        composer_h = 5 if rows >= 14 else 3
+        bar_h = 2 if flags["bar_rule"] else 1
+        panel_h = (
+            1
+            + (1 if flags["rule"] else 0)
+            + art_rows
+            + (1 if flags["art_gap"] else 0)
+            + (1 if flags["greeting"] else 0)
+            + (1 if flags["greeting_gap"] else 0)
+            + composer_h
+            + (1 if flags["hints_gap"] else 0)
+            + (1 if flags["hints"] else 0)
+            + (1 if flags["notice"] else 0)
+        )
+        slack = max(0, rows - panel_h - bar_h)
+        top_h = max(0, slack // 2)
+        return cols, rows, left_w, right_w, top_h, panel_h
+
+    def _topo_slice(side: str):
+        cols, rows, left_w, right_w, top_h, panel_h = _topo_metrics()
+        phase = ui._ambient_phase if ui.mascot.animation else 0.0
+        enabled = _topo_enabled()
+        panel_w = welcome_width().preferred
+        sx_r = max(18.0, panel_w * 0.62)
+        sy_r = max(10.0, panel_h * 0.62)
+        if side == "top":
+            return topography_region_fragments(
+                region_x=0, region_y=0, region_w=cols, region_h=max(1, top_h),
+                total_cols=cols, total_rows=rows, palette=ui.palette, phase=phase,
+                use_color=ui.use_color, enabled=enabled, sanctuary_rx=sx_r, sanctuary_ry=sy_r,
+            )
+        if side == "left":
+            return topography_region_fragments(
+                region_x=0, region_y=top_h, region_w=max(0, left_w), region_h=max(1, panel_h),
+                total_cols=cols, total_rows=rows, palette=ui.palette, phase=phase,
+                use_color=ui.use_color, enabled=enabled, sanctuary_rx=sx_r, sanctuary_ry=sy_r,
+            )
+        if side == "right":
+            return topography_region_fragments(
+                region_x=left_w + panel_w, region_y=top_h, region_w=max(0, right_w), region_h=max(1, panel_h),
+                total_cols=cols, total_rows=rows, palette=ui.palette, phase=phase,
+                use_color=ui.use_color, enabled=enabled, sanctuary_rx=sx_r, sanctuary_ry=sy_r,
+            )
+        bottom_y = min(rows - 2, top_h + panel_h)
+        bottom_h = max(1, rows - bottom_y - 2)
+        return topography_region_fragments(
+            region_x=0, region_y=bottom_y, region_w=cols, region_h=bottom_h,
+            total_cols=cols, total_rows=rows, palette=ui.palette, phase=phase,
+            use_color=ui.use_color, enabled=enabled, sanctuary_rx=sx_r, sanctuary_ry=sy_r,
+        )
+
+    workspace_label = _display_workspace_path(Path(options.workspace_root))
     footer_label = config.ui.powered_by or f"v{__version__}"
-    welcome_bar = VSplit([
-        Window(
-            FormattedTextControl(
-                lambda: ANSI(" " + ui.style(
-                    _shorten_path(workspace_label, width=max(1, ui.terminal_columns() - len(footer_label) - 3)),
-                    _DIMTXT,
-                )),
-                focusable=False,
+
+    def _welcome_bar_left() -> ANSI:
+        p = ui.palette
+        plain = ascii_required()
+        branch, dirty = git_cache.snapshot()
+        cols = ui.terminal_columns()
+        right_w = len(footer_label) + 10
+        branch_part = ""
+        branch_plain_len = 0
+        if branch and cols >= 68:
+            dirty_s = f" +{dirty}" if dirty else ""
+            b_short = _shorten_path(branch, 18 if cols >= 96 else 12)
+            branch_plain_len = 5 + 4 + len(b_short) + len(dirty_s)
+            branch_part = (
+                f"  {ui.style('│', fg_ansi(p.border))}  "
+                f"{ui.style('git:', fg_ansi(p.ink_faint))}"
+                f"{ui.style(b_short, fg_ansi(p.ink_secondary))}"
+                f"{ui.style(dirty_s, '1', fg_ansi(p.accent)) if dirty else ''}"
+            )
+        avail = max(8, cols - right_w - branch_plain_len - 8)
+        ws_s = _shorten_path(workspace_label, width=avail)
+        return ANSI(
+            f"  {pixel_led(p.success, use_color=ui.use_color, ascii_only=plain)} "
+            f"{ui.style(ws_s, fg_ansi(p.ink_muted))}{branch_part}"
+        )
+
+    def _welcome_bar_right() -> ANSI:
+        p = ui.palette
+        return ANSI(
+            f"{keycap('^K', p, use_color=ui.use_color)}  "
+            f"{ui.style(footer_label + '  ', fg_ansi(p.ink_faint))}"
+        )
+
+    welcome_bar = HSplit([
+        ConditionalContainer(
+            Window(height=1, char="─", style="class:statusbar-rule"),
+            filter=Condition(lambda: _welcome_layout_flags()["bar_rule"]),
+        ),
+        VSplit([
+            Window(FormattedTextControl(_welcome_bar_left, focusable=False), height=1, style="class:statusbar"),
+            Window(
+                FormattedTextControl(_welcome_bar_right, focusable=False),
+                height=1,
+                align=WindowAlign.RIGHT,
+                dont_extend_width=True,
+                style="class:statusbar",
             ),
-            height=1,
-        ),
-        Window(
-            FormattedTextControl(ANSI(ui.style(footer_label + " ", _DIMTXT)), focusable=False),
-            height=1,
-            align=WindowAlign.RIGHT,
-            dont_extend_width=True,
-        ),
-    ], height=1)
+        ], height=1, style="class:statusbar"),
+    ], style="class:statusbar")
 
     welcome_root = HSplit([
-        Window(height=lambda: Dimension.exact(1) if welcome_illustration()[1] else Dimension(weight=2)),
-        VSplit([Window(), welcome_panel, Window()]),
-        Window(height=Dimension(weight=3)),
+        Window(
+            FormattedTextControl(lambda: _topo_slice("top"), focusable=False),
+            height=lambda: Dimension(min=0, preferred=_topo_metrics()[4], max=_topo_metrics()[4]),
+            style="class:surface",
+            char=" ",
+        ),
+        VSplit([
+            Window(
+                FormattedTextControl(lambda: _topo_slice("left"), focusable=False),
+                width=lambda: Dimension(min=0, preferred=_topo_metrics()[2], max=_topo_metrics()[2]),
+                style="class:surface",
+                char=" ",
+            ),
+            welcome_panel,
+            Window(
+                FormattedTextControl(lambda: _topo_slice("right"), focusable=False),
+                width=lambda: Dimension(min=0, preferred=_topo_metrics()[3], max=_topo_metrics()[3]),
+                style="class:surface",
+                char=" ",
+            ),
+        ], style="class:surface"),
+        Window(
+            FormattedTextControl(lambda: _topo_slice("bottom"), focusable=False),
+            height=Dimension(min=0, weight=3),
+            style="class:surface",
+            char=" ",
+        ),
         welcome_bar,
-    ])
+    ], style="class:surface")
 
-    # ── Chat-pane scrolling: auto-follow the newest line, but let PageUp/
-    # PageDown and the mouse wheel browse history (e.g. long /help output) ──
+    # ── Chat-pane scrolling ──────────────────────────────────────────────
+
     follow = {"on": True, "last_set": 0}
 
     def _chat_max_scroll() -> int:
@@ -1226,20 +1791,18 @@ async def tui_loop(args: object, config: object) -> int:
         return max(ri.content_height - ri.window_height, 0)
 
     def _before_render(app_) -> None:
-        # While the /models picker is open, _chat_cursor_position drives the
-        # scroll (keeping the highlighted row visible) — don't fight it.
-        if state["welcome"] or picker["active"]:
+        if state["welcome"] or picker["active"] or palette_modal["active"]:
             return
         max_scroll = _chat_max_scroll()
         cur = chat_window.vertical_scroll
         if follow["on"]:
             if cur < follow["last_set"]:
-                follow["on"] = False  # mouse wheel scrolled up — stop following
+                follow["on"] = False
             else:
                 chat_window.vertical_scroll = max_scroll
                 follow["last_set"] = max_scroll
         elif cur >= max_scroll:
-            follow["on"] = True  # reached the bottom again — resume following
+            follow["on"] = True
             follow["last_set"] = cur
 
     def _after_render(app_) -> None:
@@ -1250,66 +1813,52 @@ async def tui_loop(args: object, config: object) -> int:
                 sidebar_window.vertical_scroll = sidebar_max
                 app_.invalidate()
 
-        # render_info is only fresh AFTER a render, so when following we may
-        # discover the true bottom just now — snap to it and repaint once.
-        if state["welcome"] or picker["active"] or not follow["on"]:
+        if state["welcome"] or picker["active"] or palette_modal["active"] or not follow["on"]:
             return
         max_scroll = _chat_max_scroll()
-        # The temporary activity can disappear and clamp the scroll position.
-        # Record that new bottom even if the Window already moved there.
         follow["last_set"] = max_scroll
         if chat_window.vertical_scroll != max_scroll:
             chat_window.vertical_scroll = max_scroll
             app_.invalidate()
 
-    style = Style.from_dict({
-        "surface": "bg:#0a0b10 fg:#e1e6f2",
-        "accent": "fg:#6096fa",
-        "sep": "fg:#3d4668",
-        "inputborder": "fg:#5a6cb4",
-        "composer": f"bg:{PANEL_BACKGROUND_HEX}",
-        "approvalaccent": "fg:#f0b35f bg:#0e1015",
-        "placeholder": "fg:#8b91a0",
-        "sidebar": f"bg:{PANEL_BACKGROUND_HEX}",
-        "statusbar": "bg:#25243b",
-        "overlay": "bg:#08090d",
-        "approval": "bg:#0e1015 fg:#e1e6f2",
-        "approval.border": "fg:#65739a bg:#0e1015",
-        "approval.label": "fg:#f0c878 bg:#0e1015 bold",
-        "picker": "bg:#0e1015 fg:#e1e6f2",
-        "picker.border": "fg:#7180aa bg:#0e1015",
-        "picker.label": "fg:#dce4ff bg:#0e1015 bold",
-        "completion-menu.completion": "bg:#1c1f27 fg:#c8cede",
-        "completion-menu.completion.current": "bg:#f7b76a fg:#1a1a1a",
-    })
+    # ── Desktop-Grade /models Modal Picker ────────────────────────────────
 
-    # ── /models native in-app picker ─────────────────────────────────────
-    _PICKER_CURSOR = ("1", "38;2;120;200;150")
-    _PICKER_HINT = "type search  ·  ↑↓ move  ·  enter select  ·  esc close"
+    _PICKER_HINT = "type to filter  ·  ↑↓ move  ·  enter select  ·  esc close"
 
-    def _picker_row(txt: str, model_id, highlighted: bool) -> str:
-        if model_id is None:               # provider group header
+    def _picker_row(txt: str, model_id: Optional[str], highlighted: bool) -> str:
+        p = ui.palette
+        if model_id is None:
             return f"  {txt}"
         entry = lookup_model(model_id)
         if entry is not None:
             key_ok = is_key_available(entry) or entry.tier == "local"
             context = format_context_window(entry.context_window)
-            availability = "ready" if key_ok else "key needed"
+            is_cur = entry.model_id == state["model"]
+            led = pixel_led(
+                p.accent if is_cur else p.success if key_ok else p.ink_faint,
+                use_color=ui.use_color,
+                ascii_only=ascii_required(),
+            )
+            avail = ui.style("ready", fg_ansi(p.success)) if key_ok else ui.style("key needed", fg_ansi(p.danger))
+            name_style = ("1", fg_ansi(p.accent if highlighted else p.ink))
             txt = (
-                f"{entry.display_name}  "
-                f"{ui.dim(entry.provider + ' · ' + entry.tier + ' · ' + context + ' · ' + availability)}"
+                f"{led} {ui.style(entry.display_name, *name_style)}  "
+                f"{ui.dim(entry.provider + ' · ' + entry.tier + ' · ' + context)}  {avail}"
             )
         if highlighted:
-            return f"  {ui.style('❯ ', *_PICKER_CURSOR)}{txt}"
+            return f"  {ui.style('› ', '1', fg_ansi(p.accent))}{txt}"
         return f"    {txt}"
 
     def _picker_text() -> ANSI:
+        p = ui.palette
         query = picker.get("filter", "")
         search = query + "▏" if query else "Search models…"
-        search_color = "38;2;205;212;232" if query else _DIMTXT
+        search_color = fg_ansi(p.ink if query else p.ink_faint)
+        rule_w = max(8, min(68, ui.terminal_columns() - 12))
+        rule = pixel_divider(rule_w, p, bg_hex=p.card, use_color=ui.use_color, ascii_only=ascii_required())
         lines = [
-            f" {ui.style('⌕', '38;2;140;180;255')} {ui.style(search, search_color)}",
-            f" {ui.style('─' * max(4, min(52, ui.content_width() - 6)), '38;2;48;55;78')}",
+            f" {ui.style('>', '1', fg_ansi(p.accent))} {ui.style(search, search_color)}",
+            f" {rule}",
             "",
         ]
         lines.extend(
@@ -1329,21 +1878,35 @@ async def tui_loop(args: object, config: object) -> int:
         ),
         wrap_lines=False,
         always_hide_cursor=True,
+        style="class:picker",
     )
     picker_footer = Window(
+        content=FormattedTextControl(lambda: ANSI(" " + ui.dim(_PICKER_HINT)), focusable=False),
+        height=1,
+        style="class:picker",
+    )
+    picker_header = Window(
         content=FormattedTextControl(
-            lambda: ANSI(ui.dim(_PICKER_HINT)),
+            lambda: ANSI(f" {ui.style('Select model', '1', fg_ansi(ui.palette.accent))}"),
             focusable=False,
         ),
         height=1,
+        style="class:picker",
     )
     picker_dialog = ConditionalContainer(
-        content=Frame(
-            HSplit([picker_window, Window(height=1), picker_footer]),
-            title="Select model",
-            style="class:picker",
-            width=Dimension(min=1, preferred=64, max=72),
-        ),
+        content=VSplit([
+            Window(width=1, char="▌", style="class:modal-accent"),
+            Window(width=1, char=" ", style="class:picker"),
+            HSplit([
+                Window(height=1, char=" ", style="class:picker"),
+                picker_header,
+                picker_window,
+                Window(height=1, char=" ", style="class:picker"),
+                picker_footer,
+                Window(height=1, char=" ", style="class:picker"),
+            ], style="class:picker"),
+            Window(width=2, char=" ", style="class:picker"),
+        ], width=Dimension(min=1, preferred=70, max=76), style="class:picker"),
         filter=picker_active,
     )
     picker_centered = ConditionalContainer(
@@ -1355,29 +1918,347 @@ async def tui_loop(args: object, config: object) -> int:
                     picker_dialog,
                     Window(char=" ", style="class:overlay"),
                 ],
-                height=Dimension(min=12, preferred=22, max=30),
+                height=Dimension(min=4, preferred=22, max=30),
             ),
             Window(char=" ", style="class:overlay"),
         ]),
         filter=picker_active,
     )
 
+    # ── Desktop-Grade Ctrl+K Unified Command Palette ──────────────────────
+
+    def _palette_entries(query: str) -> list[dict[str, Any]]:
+        p = ui.palette
+        next_theme_label = (
+            "Switch to Angkor Sandstone (Light)"
+            if p.mode == "dark"
+            else "Switch to Khmer Dusk (Dark)"
+        )
+        all_items: list[dict[str, Any]] = [
+            {
+                "group": "ACTIONS",
+                "title": next_theme_label,
+                "shortcut": "/theme",
+                "keywords": "theme dark light appearance sandstone dusk color",
+                "action": ("theme_toggle", None),
+            },
+            {
+                "group": "ACTIONS",
+                "title": "Switch AI model…",
+                "shortcut": "/models",
+                "keywords": "model provider openai anthropic groq gemini ollama",
+                "action": ("open_models", None),
+            },
+            {
+                "group": "ACTIONS",
+                "title": f"Cycle execution mode (now: {turn_mode_word(options)})",
+                "shortcut": "S-Tab",
+                "keywords": "mode build read-only dry-run agent plan",
+                "action": ("cycle_mode", None),
+            },
+            {
+                "group": "ACTIONS",
+                "title": "Hide details sidebar" if sidebar_state["visible"] else "Show details sidebar",
+                "shortcut": "^B",
+                "keywords": "sidebar panel context details layout",
+                "action": ("toggle_sidebar", None),
+            },
+            {
+                "group": "ACTIONS",
+                "title": "Hide Apsara mascot" if ui.mascot.enabled else "Show Apsara mascot",
+                "shortcut": "/mascot",
+                "keywords": "mascot sprite animation apsara",
+                "action": ("toggle_mascot", None),
+            },
+            {
+                "group": "ACTIONS",
+                "title": "Start fresh conversation (clear history)",
+                "shortcut": "/clear",
+                "keywords": "new chat clear reset history",
+                "action": ("run_cmd", "/clear"),
+            },
+            {
+                "group": "WORKSPACE",
+                "title": "Inspect Git diff & modified files",
+                "shortcut": "/diff",
+                "keywords": "git diff status changes workspace",
+                "action": ("run_cmd", "/diff"),
+            },
+            {
+                "group": "WORKSPACE",
+                "title": "View session context & cost",
+                "shortcut": "/status",
+                "keywords": "status tokens budget cost usage",
+                "action": ("run_cmd", "/status"),
+            },
+            {
+                "group": "WORKSPACE",
+                "title": "Inspect last turn internal steps",
+                "shortcut": "/details",
+                "keywords": "details trace tools reasoning",
+                "action": ("run_cmd", "/details"),
+            },
+            {
+                "group": "WORKSPACE",
+                "title": "List atomic turn checkpoints",
+                "shortcut": "/turns",
+                "keywords": "checkpoints undo rollback turns",
+                "action": ("run_cmd", "/turns"),
+            },
+            {
+                "group": "WORKSPACE",
+                "title": "List provider API keys",
+                "shortcut": "/key list",
+                "keywords": "api key auth credentials",
+                "action": ("run_cmd", "/key list"),
+            },
+            {
+                "group": "COMMANDS",
+                "title": "Show all slash commands",
+                "shortcut": "/help",
+                "keywords": "help commands shortcuts reference",
+                "action": ("run_cmd", "/help"),
+            },
+            {
+                "group": "COMMANDS",
+                "title": "List enabled tools & MCP connectors",
+                "shortcut": "/tools",
+                "keywords": "tools mcp plugins",
+                "action": ("run_cmd", "/tools"),
+            },
+            {
+                "group": "COMMANDS",
+                "title": "Browse installed skills",
+                "shortcut": "/skills",
+                "keywords": "skills workflows",
+                "action": ("run_cmd", "/skills"),
+            },
+            {
+                "group": "COMMANDS",
+                "title": "Export latest run as Markdown report",
+                "shortcut": "/report",
+                "keywords": "report markdown export",
+                "action": ("run_cmd", "/report"),
+            },
+            {
+                "group": "COMMANDS",
+                "title": "Quit Apsara CLI",
+                "shortcut": "^D",
+                "keywords": "exit quit close",
+                "action": ("exit_app", None),
+            },
+        ]
+        q = query.strip().lower()
+        if not q:
+            return all_items
+        return [
+            item
+            for item in all_items
+            if q in item["title"].lower()
+            or q in item["keywords"].lower()
+            or q in item["shortcut"].lower()
+            or q in item["group"].lower()
+        ]
+
+    def _refresh_palette_items() -> None:
+        items = _palette_entries(palette_modal["query"])
+        palette_modal["items"] = items
+        if not items:
+            palette_modal["selected"] = 0
+        else:
+            palette_modal["selected"] = max(0, min(palette_modal["selected"], len(items) - 1))
+
+    def _open_palette() -> None:
+        if approval["active"] or picker["active"] or keyprompt["mode"] is not None:
+            return
+        palette_modal["query"] = ""
+        palette_modal["selected"] = 0
+        _refresh_palette_items()
+        palette_modal["active"] = True
+        ui._invalidate()
+
+    def _close_palette() -> None:
+        palette_modal["active"] = False
+        palette_modal["query"] = ""
+        ui._invalidate()
+
+    def _execute_palette_selection(event) -> None:
+        items = palette_modal["items"]
+        if not items:
+            _close_palette()
+            return
+        chosen = items[palette_modal["selected"]]
+        kind, payload = chosen["action"]
+        _close_palette()
+
+        if kind == "theme_toggle":
+            new_p = ui.toggle_theme_mode(config_theme=getattr(config, "theme", None))
+            if not state["welcome"]:
+                ui.success(f"Switched theme to {new_p.name} ({new_p.mode}).")
+            return
+        if kind == "cycle_mode":
+            new_mode = _cycle_execution_mode(options)
+            if not state["welcome"]:
+                ui.info(f"Mode switched to {new_mode}.")
+            ui._invalidate()
+            return
+        if kind == "toggle_sidebar":
+            sidebar_state["visible"] = not sidebar_state["visible"]
+            ui.sidebar_visible = sidebar_state["visible"]
+            ui._invalidate()
+            return
+        if kind == "toggle_mascot":
+            ui.mascot.enabled = not ui.mascot.enabled
+            ui._mascot_changed()
+            return
+        if kind == "exit_app":
+            event.app.exit()
+            return
+        if kind == "open_models":
+            if state["welcome"]:
+                state["welcome"] = False
+                event.app.layout.focus(chat_input_window)
+            event.app.create_background_task(_run_model_picker(""))
+            return
+        if kind == "run_cmd" and isinstance(payload, str):
+            if state["welcome"]:
+                state["welcome"] = False
+                event.app.layout.focus(chat_input_window)
+            if not state["busy"]:
+                state["busy"] = True
+                follow["on"] = True
+                event.app.create_background_task(_handle_submission(payload))
+
+    def _palette_text() -> ANSI:
+        p = ui.palette
+        query = palette_modal["query"]
+        search = query + "▏" if query else "Search actions, themes, modes, commands…"
+        search_color = fg_ansi(p.ink if query else p.ink_faint)
+        dialog_w = min(66, max(44, ui.terminal_columns() - 8))
+        inner_w = dialog_w - 4
+        rule = pixel_divider(inner_w - 2, p, bg_hex=p.card, use_color=ui.use_color, ascii_only=ascii_required())
+        lines = [
+            f" {ui.style('>', '1', fg_ansi(p.accent))} {ui.style(search, search_color)}",
+            f" {rule}",
+        ]
+        items = palette_modal["items"]
+        if not items:
+            lines.extend(["", f"   {ui.dim('No matching actions or commands.')}"])
+            return ANSI("\n".join(lines))
+
+        last_group = None
+        for idx, item in enumerate(items):
+            if item["group"] != last_group:
+                last_group = item["group"]
+                lines.append("")
+                lines.append(f"  {ui.style(last_group, '1', fg_ansi(p.ink_faint))}")
+            selected = idx == palette_modal["selected"]
+            shortcut = item["shortcut"]
+            kc_plain_w = len(shortcut) + 2
+            title_max = max(12, inner_w - kc_plain_w - 8)
+            title = item["title"] if len(item["title"]) <= title_max else item["title"][: title_max - 1] + "…"
+            # 4 leading spaces/cursor + title + gap + keycap + 2 trailing spaces == inner_w
+            gap = " " * max(2, inner_w - 4 - len(title) - kc_plain_w - 2)
+            kc = keycap(shortcut, p, use_color=ui.use_color)
+            if selected:
+                lines.append(
+                    f"  {ui.style('› ', '1', fg_ansi(p.accent))}"
+                    f"{ui.style(title, '1', fg_ansi(p.accent))}{gap}{kc}"
+                )
+            else:
+                lines.append(f"    {ui.style(title, fg_ansi(p.ink_secondary))}{gap}{kc}")
+        return ANSI("\n".join(lines))
+
+    def _palette_cursor_position() -> Point:
+        # Account for header + group headers above selected item.
+        items = palette_modal["items"]
+        sel = palette_modal["selected"]
+        groups_seen = 0
+        last_g = None
+        for idx in range(min(sel + 1, len(items))):
+            if items[idx]["group"] != last_g:
+                last_g = items[idx]["group"]
+                groups_seen += 1
+        return Point(x=0, y=max(0, 2 + sel + groups_seen * 2))
+
+    palette_window = Window(
+        content=FormattedTextControl(
+            _palette_text,
+            focusable=False,
+            get_cursor_position=_palette_cursor_position,
+        ),
+        wrap_lines=False,
+        always_hide_cursor=True,
+        style="class:palette",
+    )
+    palette_footer = Window(
+        content=FormattedTextControl(
+            lambda: ANSI(" " + ui.dim("type to filter  ·  ↑↓ navigate  ·  enter run  ·  esc close")),
+            focusable=False,
+        ),
+        height=1,
+        style="class:palette",
+    )
+    palette_header = Window(
+        content=FormattedTextControl(
+            lambda: ANSI(f" {ui.style('Command Palette', '1', fg_ansi(ui.palette.accent))}"),
+            focusable=False,
+        ),
+        height=1,
+        style="class:palette",
+    )
+    palette_dialog = ConditionalContainer(
+        content=VSplit([
+            Window(width=1, char="▌", style="class:modal-accent"),
+            Window(width=1, char=" ", style="class:palette"),
+            HSplit([
+                Window(height=1, char=" ", style="class:palette"),
+                palette_header,
+                palette_window,
+                Window(height=1, char=" ", style="class:palette"),
+                palette_footer,
+                Window(height=1, char=" ", style="class:palette"),
+            ], style="class:palette"),
+            Window(width=2, char=" ", style="class:palette"),
+        ], width=Dimension(min=1, preferred=66, max=66), style="class:palette"),
+        filter=palette_active,
+    )
+    palette_centered = ConditionalContainer(
+        content=HSplit([
+            Window(char=" ", style="class:overlay"),
+            VSplit(
+                [
+                    Window(char=" ", style="class:overlay"),
+                    palette_dialog,
+                    Window(char=" ", style="class:overlay"),
+                ],
+                height=Dimension(min=4, preferred=22, max=28),
+            ),
+            Window(char=" ", style="class:overlay"),
+        ]),
+        filter=palette_active,
+    )
+
     body = FloatContainer(
         content=DynamicContainer(lambda: welcome_root if state["welcome"] else chat_root),
-        # An explicit container style paints spacer windows and margins too.
-        # A default theme alone leaves blank cells in the terminal's own color.
         style="class:surface",
         floats=[
-            Float(xcursor=True, ycursor=True, content=CompletionsMenu(max_height=16, scroll_offset=1)),
+            Float(
+                xcursor=True,
+                ycursor=True,
+                content=CompletionsMenu(max_height=14, scroll_offset=1, display_arrows=True),
+            ),
             Float(left=0, right=0, top=0, bottom=0, content=picker_centered),
+            Float(left=0, right=0, top=0, bottom=0, content=palette_centered),
         ],
     )
+
+    # ── Model picker helpers ─────────────────────────────────────────────
 
     def _render_picker() -> None:
         ui._invalidate()
 
     def _apply_picker_filter(query: str) -> bool:
-        """Rebuild model rows while preserving a useful active selection."""
         _headers, rows, shown_any = build_model_rows(state["model"], query, ui)
         picker["filter"] = query
         if not shown_any:
@@ -1394,19 +2275,12 @@ async def tui_loop(args: object, config: object) -> int:
         picker["rows"] = rows
         picker["selectable"] = selectable
         picker["selected"] = next(
-            (
-                i
-                for i in selectable
-                if rows[i][1] in {previous_id, state["model"]}
-            ),
+            (i for i in selectable if rows[i][1] in {previous_id, state["model"]}),
             selectable[0],
         )
         picker_window.vertical_scroll = 0
         _render_picker()
         return True
-
-    def _finalize_picker(chosen) -> None:
-        ui._invalidate()
 
     def _picker_move(delta: int) -> None:
         sel = picker["selectable"]
@@ -1438,29 +2312,29 @@ async def tui_loop(args: object, config: object) -> int:
             picker["active"] = False
             picker["future"] = None
 
-        input_buffer.reset()  # drop any stray keys that reached the input box
-        _finalize_picker(chosen)
+        input_buffer.reset()
+        ui._invalidate()
         if chosen is None:
             ui.info("No change — model selection cancelled.")
             return
 
-        # Switch — with fully inline key entry if the model needs a key.
         state["model"] = await _switch_model_tui(chosen)
 
-    # ── Inline API-key entry (native, in-pane) ────────────────────────────
+    # ── Inline API-key entry (native, in-pane) ───────────────────────────
+
     def _kp_resolve(value) -> None:
         fut = keyprompt["future"]
         if fut is not None and not fut.done():
             fut.set_result(value)
 
     async def _prompt_for_key(env_var: str) -> Optional[str]:
-        """Masked key entry in the chat pane; returns the key or None if skipped."""
+        p = ui.palette
         previous_activity = ui.mascot.state
         ui.set_mascot_state("waiting")
         ui.lines.append("")
         ui.lines.append(
-            f"  {ui.style('?', '38;2;247;200;100')} Enter your "
-            f"{ui.style(env_var, '1', '38;2;255;220;140')} "
+            f"  {ui.style('?', '1', fg_ansi(p.accent))} Enter your "
+            f"{ui.style(env_var, '1', fg_ansi(p.accent))} "
             f"{ui.dim('(hidden — Enter to skip)')}"
         )
         input_buffer.reset()
@@ -1479,10 +2353,11 @@ async def tui_loop(args: object, config: object) -> int:
     async def _prompt_yes_no(
         question: str, yes_label: str = "y  save", no_label: str = "n  session only"
     ) -> bool:
+        p = ui.palette
         ui.lines.append(
             f"  {question}  "
-            f"{ui.badge(yes_label, '17', '48;2;80;170;140')}  "
-            f"{ui.badge(no_label, '17', '48;2;120;100;80')}"
+            f"{ui.badge(yes_label, fg_ansi(p.accent_ink), bg_ansi(p.accent))}  "
+            f"{ui.badge(no_label, fg_ansi(p.ink_secondary), bg_ansi(p.subtle_strong))}"
         )
         keyprompt["future"] = asyncio.get_event_loop().create_future()
         keyprompt["mode"] = "yesno"
@@ -1494,14 +2369,9 @@ async def tui_loop(args: object, config: object) -> int:
             keyprompt["future"] = None
 
     async def _switch_model_tui(raw_name: str) -> str:
-        """
-        TUI-native equivalent of chat._switch_model: same display, but the
-        missing-key prompt and the save y/n happen inline in the chat pane
-        (masked input + key bindings) instead of via getpass, so the
-        full-screen UI is never suspended onto a bare terminal.
-        """
         from apsara_cli.engine.models import resolve_model_id
 
+        p = ui.palette
         resolved = resolve_model_id(raw_name)
         entry = lookup_model(raw_name)
         if entry is None:
@@ -1515,7 +2385,7 @@ async def tui_loop(args: object, config: object) -> int:
                 ui.info("Model switch cancelled — continuing with the current model.")
                 return state["model"]
             if resolved != state["model"]:
-                ui.info(f"Switched to {ui.style(resolved, '1', '38;2;188;218;255')}")
+                ui.info(f"Switched to {ui.style(resolved, '1', fg_ansi(p.accent))}")
             _refresh_context_usage(ui, history, resolved)
             return resolved
 
@@ -1529,8 +2399,8 @@ async def tui_loop(args: object, config: object) -> int:
         ctx = format_context_window(entry.context_window)
         ui.print_line()
         ui.print_line(
-            f"  {ui.style('◆', '38;2;100;150;220')} "
-            f"{ui.style(entry.display_name, '1', '38;2;220;225;240')}  "
+            f"  {ui.style('●', '1', fg_ansi(p.accent))} "
+            f"{ui.style(entry.display_name, '1', fg_ansi(p.ink))}  "
             f"{ui.dim(entry.model_id)}  {ui.dim(ctx + ' ctx')}"
         )
         ui.print_line(f"  {ui.dim(model_price_label(entry.model_id))}")
@@ -1539,21 +2409,19 @@ async def tui_loop(args: object, config: object) -> int:
                 f"{entry.display_name} is a paid model. Requests may be billed by "
                 f"{entry.provider.capitalize()} at its current rates."
             )
-            confirmed = await _prompt_yes_no(
-                "Switch to this paid model?", "y  switch", "n  cancel"
-            )
+            confirmed = await _prompt_yes_no("Switch to this paid model?", "y  switch", "n  cancel")
             if not confirmed:
                 ui.info("Model switch cancelled — continuing with the current model.")
                 return state["model"]
         if entry.tier == "local":
-            ui.print_line(f"  {ui.style('✓ local model — no API key required', '38;2;120;200;150')}")
+            ui.print_line(f"  {ui.style('✓ local model — no API key required', fg_ansi(p.success))}")
         elif is_key_available(entry):
-            ui.print_line(f"  {ui.style(f'✓ {entry.env_var} is set', '38;2;120;200;150')}")
+            ui.print_line(f"  {ui.style(f'✓ {entry.env_var} is set', fg_ansi(p.success))}")
         else:
             ui.print_line(
-                f"  {ui.style('✗', '38;2;220;120;100')} "
-                f"{ui.style(entry.env_var, '1', '38;2;255;220;140')} "
-                f"{ui.style('is not set', '38;2;220;120;100')}"
+                f"  {ui.style('✗', fg_ansi(p.danger))} "
+                f"{ui.style(entry.env_var, '1', fg_ansi(p.accent))} "
+                f"{ui.style('is not set', fg_ansi(p.danger))}"
             )
             raw_key = await _prompt_for_key(entry.env_var)
             if raw_key:
@@ -1561,9 +2429,7 @@ async def tui_loop(args: object, config: object) -> int:
                 looks_valid, message = validate_key_format(entry.env_var, raw_key)
                 if not looks_valid:
                     ui.warning(f"That doesn't match the usual format. {message}")
-                    if not await _prompt_yes_no(
-                        "Use this key anyway?", "y  use", "n  cancel"
-                    ):
+                    if not await _prompt_yes_no("Use this key anyway?", "y  use", "n  cancel"):
                         raw_key = None
             if raw_key:
                 os.environ[entry.env_var] = raw_key
@@ -1582,17 +2448,16 @@ async def tui_loop(args: object, config: object) -> int:
                 else:
                     ui.info("Key active for this session only — not saved to disk.")
             else:
-                ui.warning(
-                    f"No key entered. Use /key set {entry.provider} when you're ready."
-                )
+                ui.warning(f"No key entered. Use /key set {entry.provider} when you're ready.")
 
         if resolved != state["model"]:
-            ui.info(f"Switched to {ui.style(resolved, '1', '38;2;188;218;255')}")
+            ui.info(f"Switched to {ui.style(resolved, '1', fg_ansi(p.accent))}")
         _refresh_context_usage(ui, history, resolved)
         return resolved
 
+    # ── Native inline approval bridge ────────────────────────────────────
+
     def _native_confirm(action: str, payload: dict[str, Any]) -> bool:
-        """Block only the agent worker while the main TUI operates the dialog."""
         is_trust = action == "trust_workspace_code"
         allows_blanket = action_allows_blanket_approval(action)
         if ui.approve_all and allows_blanket:
@@ -1627,9 +2492,11 @@ async def tui_loop(args: object, config: object) -> int:
         ui.start_spinner("Apsara is working")
         return result in {"approve", "always"}
 
+    # ── Key Bindings ─────────────────────────────────────────────────────
+
     kb = KeyBindings()
 
-    @kb.add("c-c", filter=~approval_active & ~picker_active & ~kp_any)
+    @kb.add("c-c", filter=~any_modal & ~kp_any)
     def _interrupt(event) -> None:
         if state["busy"]:
             if turn_controller.cancel():
@@ -1641,11 +2508,37 @@ async def tui_loop(args: object, config: object) -> int:
     def _eof(event) -> None:
         event.app.exit()
 
-    @kb.add("escape", "enter", filter=~picker_active & ~kp_any & ~approval_active)
+    @kb.add("escape", "enter", filter=~any_modal & ~kp_any)
     def _newline(event) -> None:
         event.current_buffer.insert_text("\n")
 
-    # ── Native action-review overlay ──────────────────────────────────────
+    @kb.add("s-tab", filter=~any_modal & ~kp_any)
+    def _cycle_mode_key(event) -> None:
+        """Shift+Tab cycles Build -> Read-only -> Dry-run live like Desktop's mode pill."""
+        if state["busy"]:
+            return
+        new_mode = _cycle_execution_mode(options)
+        if not state["welcome"]:
+            ui.info(f"Mode switched to {new_mode}.")
+        event.app.invalidate()
+
+    # Quick-starter Alt+1..4 shortcuts on the Welcome screen
+    for _idx, (_num, _lbl, _starter_prompt) in enumerate(_QUICK_STARTERS):
+        def _make_starter_handler(prompt_text: str):
+            def _handler(event) -> None:
+                if not state["welcome"] or state["busy"]:
+                    return
+                input_buffer.text = prompt_text
+                input_buffer.cursor_position = len(prompt_text)
+                event.app.invalidate()
+            return _handler
+
+        kb.add("escape", _num, filter=Condition(lambda: state["welcome"]) & ~any_modal & ~kp_any)(
+            _make_starter_handler(_starter_prompt)
+        )
+
+    # ── Native action-review overlay bindings ────────────────────────────
+
     def _approval_resolve(result: str) -> None:
         approval["result"] = result
         approval["active"] = False
@@ -1700,7 +2593,8 @@ async def tui_loop(args: object, config: object) -> int:
     def _approval_page_down(event) -> None:
         approval_window.vertical_scroll += 10
 
-    # ── /models picker navigation (only while the picker is open) ─────────
+    # ── /models picker bindings ──────────────────────────────────────────
+
     @kb.add("up", filter=picker_active, eager=True)
     def _picker_up(event) -> None:
         _picker_move(-1)
@@ -1729,7 +2623,57 @@ async def tui_loop(args: object, config: object) -> int:
         if char and char.isprintable():
             _apply_picker_filter(picker["filter"] + char)
 
-    # ── Inline key-prompt bindings (only while a key prompt is open) ──────
+    # ── Command Palette bindings (Ctrl+K / Ctrl+P) ───────────────────────
+
+    @kb.add("c-k", filter=~approval_active & ~picker_active & ~kp_any, eager=True)
+    @kb.add("c-p", filter=~approval_active & ~picker_active & ~kp_any, eager=True)
+    def _toggle_palette_key(event) -> None:
+        if palette_modal["active"]:
+            _close_palette()
+        else:
+            _open_palette()
+
+    @kb.add("up", filter=palette_active, eager=True)
+    def _palette_up(event) -> None:
+        items = palette_modal["items"]
+        if items:
+            palette_modal["selected"] = (palette_modal["selected"] - 1) % len(items)
+            ui._invalidate()
+
+    @kb.add("down", filter=palette_active, eager=True)
+    def _palette_down(event) -> None:
+        items = palette_modal["items"]
+        if items:
+            palette_modal["selected"] = (palette_modal["selected"] + 1) % len(items)
+            ui._invalidate()
+
+    @kb.add("enter", filter=palette_active, eager=True)
+    def _palette_accept(event) -> None:
+        _execute_palette_selection(event)
+
+    @kb.add("escape", filter=palette_active, eager=True)
+    @kb.add("c-c", filter=palette_active, eager=True)
+    def _palette_cancel(event) -> None:
+        _close_palette()
+
+    @kb.add("backspace", filter=palette_active, eager=True)
+    def _palette_backspace(event) -> None:
+        palette_modal["query"] = palette_modal["query"][:-1]
+        palette_modal["selected"] = 0
+        _refresh_palette_items()
+        ui._invalidate()
+
+    @kb.add(Keys.Any, filter=palette_active, eager=True, is_global=True)
+    def _palette_search(event) -> None:
+        char = event.data
+        if char and char.isprintable():
+            palette_modal["query"] += char
+            palette_modal["selected"] = 0
+            _refresh_palette_items()
+            ui._invalidate()
+
+    # ── Inline key-prompt bindings ───────────────────────────────────────
+
     @kb.add("enter", filter=kp_key, eager=True)
     def _kp_key_submit(event) -> None:
         text = input_buffer.text
@@ -1739,7 +2683,7 @@ async def tui_loop(args: object, config: object) -> int:
     @kb.add("escape", filter=kp_key, eager=True)
     def _kp_key_skip(event) -> None:
         input_buffer.reset()
-        _kp_resolve("")  # empty → skipped
+        _kp_resolve("")
 
     @kb.add("y", filter=kp_yesno, eager=True)
     @kb.add("Y", filter=kp_yesno, eager=True)
@@ -1753,30 +2697,22 @@ async def tui_loop(args: object, config: object) -> int:
     def _kp_no(event) -> None:
         _kp_resolve(False)
 
-    @kb.add("c-p")
-    def _command_palette(event) -> None:
-        """ctrl+p: browse every slash command in the completion menu."""
-        if not input_buffer.text.startswith("/"):
-            input_buffer.reset()
-            input_buffer.insert_text("/")
-        input_buffer.start_completion(select_first=False)
+    # ── Sidebar & Scroll bindings ────────────────────────────────────────
 
-    @kb.add("c-b")
+    @kb.add("c-b", filter=~any_modal)
     def _toggle_sidebar(event) -> None:
-        """Show details on demand without permanently shrinking the chat."""
         sidebar_state["visible"] = not sidebar_state["visible"]
         ui.sidebar_visible = sidebar_state["visible"]
         event.app.invalidate()
 
-    @kb.add("c-up")
+    @kb.add("c-up", filter=~any_modal)
     def _scroll_sidebar_up(event) -> None:
-        """Scroll the workspace details independently of the transcript."""
         if not sidebar_state["visible"]:
             return
         sidebar_window.vertical_scroll = max(sidebar_window.vertical_scroll - 1, 0)
         event.app.invalidate()
 
-    @kb.add("c-down")
+    @kb.add("c-down", filter=~any_modal)
     def _scroll_sidebar_down(event) -> None:
         if not sidebar_state["visible"]:
             return
@@ -1785,14 +2721,14 @@ async def tui_loop(args: object, config: object) -> int:
         sidebar_window.vertical_scroll = min(sidebar_window.vertical_scroll + 1, max_scroll)
         event.app.invalidate()
 
-    @kb.add("pageup")
+    @kb.add("pageup", filter=~any_modal)
     def _scroll_up(event) -> None:
         ri = chat_window.render_info
         page = max((ri.window_height if ri else 10) - 1, 1)
         follow["on"] = False
         chat_window.vertical_scroll = max(chat_window.vertical_scroll - page, 0)
 
-    @kb.add("pagedown")
+    @kb.add("pagedown", filter=~any_modal)
     def _scroll_down(event) -> None:
         ri = chat_window.render_info
         page = max((ri.window_height if ri else 10) - 1, 1)
@@ -1803,12 +2739,12 @@ async def tui_loop(args: object, config: object) -> int:
             follow["on"] = True
             follow["last_set"] = new_scroll
 
+    # ── Submission handler ───────────────────────────────────────────────
+
     async def _handle_submission(text: str) -> None:
         try:
             ui.append_user_message(text)
 
-            # /models needs the native async picker (not the blocking pick_model
-            # inside handle_chat_command, which can't read keys under the TUI).
             if text == "/models" or text.startswith("/models "):
                 await _run_model_picker(text[len("/models"):].strip().lower())
                 return
@@ -1826,13 +2762,11 @@ async def tui_loop(args: object, config: object) -> int:
                     text, history, state["model"], options, config, ui
                 )
                 state["model"] = new_model
+                git_cache.invalidate()
                 if not keep:
                     app.exit()
                 return
 
-            # Bare `apsara` should be the complete onboarding path. Prompt for
-            # the default model's key inside the TUI on first use instead of
-            # requiring a separate `apsara login` step.
             if _model_needs_key(state["model"]):
                 state["model"] = await _switch_model_tui(state["model"])
                 if _model_needs_key(state["model"]):
@@ -1840,8 +2774,6 @@ async def tui_loop(args: object, config: object) -> int:
                     ui.set_mascot_state("blocked")
                     return
 
-            # execute_instruction drives begin_turn/finish_turn, which renders
-            # the '+ Thought:' marker and preserves details for /details.
             def _run_agent_turn():
                 return turn_controller.run(
                     execute_instruction(text, state["model"], list(history), options, ui)
@@ -1858,6 +2790,7 @@ async def tui_loop(args: object, config: object) -> int:
             if usage and usage.get("total_tokens") is not None:
                 ui.usage(usage)
             save_if_needed(history, state["model"], options, ui)
+            git_cache.invalidate()
             ui.mascot.finish_turn(ui._turn_outcome, getattr(ui, "last_run_state", "completed"))
         except Exception as exc:
             ui.stop_spinner()
@@ -1871,9 +2804,8 @@ async def tui_loop(args: object, config: object) -> int:
         "enter",
         filter=(
             Condition(lambda: not input_buffer.complete_state)
-            & ~picker_active
+            & ~any_modal
             & ~kp_any
-            & ~approval_active
         ),
     )
     def _submit(event) -> None:
@@ -1884,8 +2816,17 @@ async def tui_loop(args: object, config: object) -> int:
         if state["busy"]:
             ui.warning("Apsara is still working. Wait for this turn to finish before sending another.")
             return
+        # Allow /theme switching directly on the welcome screen without forcing chat transition!
+        if state["welcome"] and (text == "/theme" or text.startswith("/theme ")):
+            choice = text[len("/theme"):].strip().lower()
+            if choice in {"dark", "light", "toggle", "dusk", "sandstone", "khmer-dusk", "angkor-sandstone"}:
+                if choice == "toggle":
+                    ui.toggle_theme_mode(config_theme=getattr(config, "theme", None))
+                else:
+                    ui.set_theme_mode(choice, config_theme=getattr(config, "theme", None))
+                event.app.invalidate()
+                return
         if state["welcome"]:
-            # First message: swap the centered welcome for the chat layout.
             state["welcome"] = False
             event.app.layout.focus(chat_input_window)
         state["busy"] = True
@@ -1901,13 +2842,14 @@ async def tui_loop(args: object, config: object) -> int:
             focused_element=welcome_input_window if state["welcome"] else chat_input_window,
         ),
         key_bindings=kb,
-        style=style,
+        style=DynamicStyle(lambda: style_ref[0]),
         color_depth=color_depth_for_ui(options.use_color),
         full_screen=True,
         mouse_support=True,
         before_render=_before_render,
         after_render=_after_render,
     )
+    app.ttimeoutlen = 0.05
     ui.attach(app)
     ui.native_confirmation_handler = _native_confirm
 

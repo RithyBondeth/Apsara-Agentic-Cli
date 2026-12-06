@@ -70,7 +70,7 @@ async def mcp_status(args: Any, config: Any) -> int:
             state, colour = "needs approval", "38;2;240;190;110"
 
         ui.print_line(
-            f"  {ui.style('◆', colour)} {ui.style(server.name, '1', '38;2;220;225;240')}  "
+            f"  {ui.style('●', colour)} {ui.style(server.name, '1', '38;2;220;225;240')}  "
             f"{ui.dim(server.transport)}  {ui.style(state, colour)}"
         )
         ui.print_line(f"      {ui.dim(server.describe())}")

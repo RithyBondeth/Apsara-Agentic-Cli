@@ -15,25 +15,42 @@ if TYPE_CHECKING:
     from apsara_cli.config.cli_config import CliConfig
 
 
+from apsara_cli.shared.theme import KHMER_DUSK, fg_ansi, pixel_divider, time_of_day_greeting
+
 _WORDMARK = "APSARA AGENTIC"
-_SUBTITLE_COLOR = "38;2;168;172;205"
 _TRANSPARENT = "------"
 _CELL_WIDTH = 13  # One hexadecimal quadrant mask followed by two RGB colors.
 _QUADRANTS = " ▘▝▀▖▌▞▛▗▚▐▜▄▙▟█"
 
 
-@lru_cache(maxsize=3)
-def _welcome_art(scene: str) -> tuple[int, tuple[str, ...]]:
-    asset = files("apsara_cli.shared").joinpath("assets/welcome.json").read_text("utf-8")
-    frame = json.loads(asset)[scene]
+def brand_wordmark(ui: "ConsoleUI", *, upper: bool = False) -> str:
+    """Two-tone Apsara Agentic wordmark matching Desktop WorkspaceSidebar."""
+    p = getattr(ui, "palette", KHMER_DUSK)
+    first = "APSARA" if upper else "Apsara"
+    second = "AGENTIC" if upper else "Agentic"
+    return (
+        f"{ui.style(first, '1', fg_ansi(p.ink))} "
+        f"{ui.style(second, '1', fg_ansi(p.accent))}"
+    )
+
+
+@lru_cache(maxsize=12)
+def _welcome_art(scene: str, bg_hex: str = "") -> tuple[int, tuple[str, ...]]:
+    asset = json.loads(files("apsara_cli.shared").joinpath("assets/welcome.json").read_text("utf-8"))
+    frame = asset.get(scene) or asset["angkor"]
     width = len(frame[0]) // _CELL_WIDTH
+    surface_bg = (
+        "48;2;" + ";".join(map(str, bytes.fromhex(bg_hex.lstrip("#"))))
+        if bg_hex and len(bg_hex.lstrip("#")) == 6
+        else ""
+    )
     lines = []
     for row in frame:
         cells = []
         for x in range(0, len(row), _CELL_WIDTH):
             mask = int(row[x], 16)
             if not mask:
-                cells.append(" ")
+                cells.append(f"\x1b[{surface_bg}m \x1b[0m" if surface_bg else " ")
                 continue
             foreground, background = row[x + 1:x + 7], row[x + 7:x + 13]
             rgb = ";".join(map(str, bytes.fromhex(foreground)))
@@ -41,6 +58,8 @@ def _welcome_art(scene: str) -> tuple[int, tuple[str, ...]]:
             if background != _TRANSPARENT:
                 rgb = ";".join(map(str, bytes.fromhex(background)))
                 codes += f";48;2;{rgb}"
+            elif surface_bg:
+                codes += f";{surface_bg}"
             cells.append(f"\x1b[{codes}m{_QUADRANTS[mask]}\x1b[0m")
         lines.append("".join(cells))
     return width, tuple(lines)
@@ -49,7 +68,7 @@ def _welcome_art(scene: str) -> tuple[int, tuple[str, ...]]:
 def welcome_art(
     ui: "ConsoleUI", width: int, rows: int, *, angkor: bool = False
 ) -> tuple[int, tuple[str, ...]]:
-    """Return the supplied idle sprite with the optional Angkor Wat backdrop."""
+    """Return the crisp Desktop idle sprite with the theme-matched Angkor Wat backdrop."""
     from apsara_cli.shared.mascot import ascii_required
 
     if rows < 29 or width < 22 or not ui.mascot.enabled or not ui.use_color or ascii_required():
@@ -58,9 +77,24 @@ def welcome_art(
         _QUADRANTS.encode(sys.stdout.encoding or "utf-8")
     except UnicodeEncodeError:
         return 0, ()
+    p = getattr(ui, "palette", KHMER_DUSK)
     if angkor and width >= 56:
-        return _welcome_art("angkor" if width >= 68 else "angkor_compact")
-    return _welcome_art("mascot")
+        if p.mode == "light":
+            if width >= 76 and rows >= 38:
+                scene = "angkor_hd_light"
+            elif width >= 68:
+                scene = "angkor_light"
+            else:
+                scene = "angkor_compact_light"
+        else:
+            if width >= 76 and rows >= 38:
+                scene = "angkor_hd"
+            elif width >= 68:
+                scene = "angkor"
+            else:
+                scene = "angkor_compact"
+        return _welcome_art(scene, p.canvas)
+    return _welcome_art("mascot", p.canvas)
 
 
 def welcome_logo_lines(ui: "ConsoleUI", width: int, rows: int, *, center: bool = False) -> list[str]:
@@ -124,24 +158,38 @@ def banner_taglines(config: "CliConfig") -> tuple[str, str]:
 
 def render_welcome_banner(ui: "ConsoleUI", config: "CliConfig") -> list[str]:
     from apsara_cli.shared.ui import terminal_width
+    from apsara_cli.shared.mascot import ascii_required
 
+    p = getattr(ui, "palette", KHMER_DUSK)
     terminal = max(12, min(terminal_width(), 112))
     lines: list[str] = [""]
 
-    lines.extend(welcome_logo_lines(ui, terminal, shutil.get_terminal_size().lines, center=True))
+    art_width, art = welcome_art(ui, min(terminal - 4, 84), shutil.get_terminal_size().lines, angkor=True)
+    title = config.ui.welcome_title
+    if art:
+        art_pad = " " * max((terminal - art_width) // 2, 2)
+        lines.extend(art_pad + line for line in art)
+        lines.append("")
+        wm = brand_wordmark(ui) if not title else ui.style(title, "1", fg_ansi(p.accent))
+        wm_plain = title or "Apsara Agentic"
+        lines.append(" " * max((terminal - len(wm_plain)) // 2, 2) + wm)
+    else:
+        wm = brand_wordmark(ui, upper=True) if not title else ui.style(title, "1", fg_ansi(p.accent))
+        wm_plain = title or _WORDMARK
+        lines.append(" " * max((terminal - len(wm_plain)) // 2, 2) + wm)
 
     wrap_w = max(1, min(68, terminal - 4))
-    title = config.ui.welcome_title
+    greeting = time_of_day_greeting()
     subtitle, powered = banner_taglines(config)
 
-    lines.append("")
-    if title:
-        for text in wrap_banner_text(title, wrap_w):
-            lines.append(_centered(ui, text, terminal, "1", "38;2;225;230;242"))
+    rule_w = min(44, max(12, terminal - 8))
+    rule = pixel_divider(rule_w, p, bg_hex=p.canvas, use_color=ui.use_color, ascii_only=ascii_required())
+    lines.append(" " * max((terminal - rule_w) // 2, 2) + rule)
+    lines.append(_centered(ui, greeting, terminal, "1", fg_ansi(p.ink)))
     for text in wrap_banner_text(subtitle, wrap_w):
-        lines.append(_centered(ui, text, terminal, _SUBTITLE_COLOR))
+        lines.append(_centered(ui, text, terminal, fg_ansi(p.ink_muted)))
     for text in wrap_banner_text(powered, wrap_w):
-        lines.append(_centered(ui, text, terminal, "38;2;200;166;110"))
+        lines.append(_centered(ui, text, terminal, fg_ansi(p.accent)))
     return lines
 
 

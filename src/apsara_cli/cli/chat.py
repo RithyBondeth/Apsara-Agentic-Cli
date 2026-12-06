@@ -29,6 +29,19 @@ from apsara_cli.cli.session import (
     save_session_messages,
 )
 from apsara_cli.shared.text import summarize_history  # noqa: F401 (kept for potential external use)
+from apsara_cli.shared.theme import (
+    ApsaraPalette,
+    KHMER_DUSK,
+    bg_ansi,
+    fg_ansi,
+    normalize_theme_mode,
+    palette_for_mode,
+    pixel_led,
+)
+
+
+def _ui_palette(ui: object) -> ApsaraPalette:
+    return getattr(ui, "palette", KHMER_DUSK)
 from apsara_cli.shared.ui import ConsoleUI
 from apsara_cli.shared.ui import Theme, DEFAULT_THEME
 from apsara_cli.engine.tools import agent_runtime_context, get_agent_tools
@@ -128,12 +141,13 @@ def _switch_model(raw_name: str, current_model: str, options: "ResolvedOptions",
             return current_model
         if health_message:
             ui.warning(health_message)
+        p = _ui_palette(ui)
         ctx = format_context_window(entry.context_window)
         has_key = is_key_available(entry)
         ui.print_line()
         ui.print_line(
-            f"  {ui.style('◆', '38;2;100;150;220')} "
-            f"{ui.style(entry.display_name, '1', '38;2;220;225;240')}  "
+            f"  {ui.style('●', '1', fg_ansi(p.accent))} "
+            f"{ui.style(entry.display_name, '1', fg_ansi(p.ink))}  "
             f"{ui.dim(entry.model_id)}  {ui.dim(ctx + ' ctx')}"
         )
         ui.print_line(f"  {ui.dim(model_price_label(entry.model_id))}")
@@ -143,27 +157,27 @@ def _switch_model(raw_name: str, current_model: str, options: "ResolvedOptions",
                 f"{entry.provider.capitalize()} at its current rates."
             )
             ui.print_line(
-                f"  {ui.badge('y  switch', '17', '48;2;80;170;140')}  "
-                f"{ui.badge('n  cancel', '17', '48;2;120;100;80')}"
+                f"  {ui.badge('y  switch', fg_ansi(p.accent_ink), bg_ansi(p.accent))}  "
+                f"{ui.badge('n  cancel', fg_ansi(p.ink_secondary), bg_ansi(p.subtle_strong))}"
             )
             if ui.read_single_key() not in {"y", "Y"}:
                 ui.info("Model switch cancelled — continuing with the current model.")
                 return current_model
         if entry.tier == "local":
-            ui.print_line(f"  {ui.style('✓ local model — no API key required', '38;2;120;200;150')}")
+            ui.print_line(f"  {ui.style('✓ local model — no API key required', fg_ansi(p.success))}")
         elif has_key:
-            ui.print_line(f"  {ui.style(f'✓ {entry.env_var} is set', '38;2;120;200;150')}")
+            ui.print_line(f"  {ui.style(f'✓ {entry.env_var} is set', fg_ansi(p.success))}")
         else:
             # ── Prompt for missing API key ─────────────────────────────
             ui.print_line(
-                f"  {ui.style('✗', '38;2;220;120;100')} "
-                f"{ui.style(entry.env_var, '1', '38;2;255;220;140')} "
-                f"{ui.style('is not set', '38;2;220;120;100')}"
+                f"  {ui.style('✗', fg_ansi(p.danger))} "
+                f"{ui.style(entry.env_var, '1', fg_ansi(p.accent))} "
+                f"{ui.style('is not set', fg_ansi(p.danger))}"
             )
             ui.print_line()
             ui.print_line(
-                f"  {ui.style('?', '38;2;247;200;100')} "
-                f"Enter your {ui.style(entry.env_var, '1', '38;2;255;220;140')} "
+                f"  {ui.style('?', fg_ansi(p.accent))} "
+                f"Enter your {ui.style(entry.env_var, '1', fg_ansi(p.accent))} "
                 f"{ui.dim('(hidden — press Enter to skip)')}"
             )
             try:
@@ -175,10 +189,11 @@ def _switch_model(raw_name: str, current_model: str, options: "ResolvedOptions",
                 os.environ[entry.env_var] = raw_key.strip()
                 ui.success(f"{entry.env_var} active for this session.")
                 ui.print_line()
+                p = _ui_palette(ui)
                 ui.print_line(
                     f"  Save to .env?  "
-                    f"{ui.badge('y  save', '17', '48;2;80;170;140')}  "
-                    f"{ui.badge('n  session only', '17', '48;2;120;100;80')}"
+                    f"{ui.badge('y  save', fg_ansi(p.accent_ink), bg_ansi(p.success))}  "
+                    f"{ui.badge('n  session only', fg_ansi(p.ink), bg_ansi(p.subtle_strong))}"
                 )
                 save_choice = ui.read_single_key()
                 if save_choice in {"y", "Y", "\r", "\n", ""}:
@@ -204,16 +219,18 @@ def _switch_model(raw_name: str, current_model: str, options: "ResolvedOptions",
             f"'{raw_name}' is not in the built-in registry. Its pricing is unknown "
             "and the provider may bill requests."
         )
+        p = _ui_palette(ui)
         ui.print_line(
-            f"  {ui.badge('y  switch', '17', '48;2;80;170;140')}  "
-            f"{ui.badge('n  cancel', '17', '48;2;120;100;80')}"
+            f"  {ui.badge('y  switch', fg_ansi(p.accent_ink), bg_ansi(p.success))}  "
+            f"{ui.badge('n  cancel', fg_ansi(p.ink), bg_ansi(p.subtle_strong))}"
         )
         if resolved != current_model and ui.read_single_key() not in {"y", "Y"}:
             ui.info("Model switch cancelled — continuing with the current model.")
             return current_model
 
     if resolved != current_model:
-        ui.info(f"Switched to {ui.style(resolved, '1', '38;2;188;218;255')}")
+        p = _ui_palette(ui)
+        ui.info(f"Switched to {ui.style(resolved, '1', fg_ansi(p.accent))}")
     return resolved
 
 
@@ -254,37 +271,60 @@ def mode_line_parts(options: "ResolvedOptions", current_model: str) -> tuple[str
     return turn_mode_word(options), model_name, provider
 
 
+def resolve_theme_mode(args: object, config: object) -> str:
+    """Resolve CLI theme mode: ``--theme`` > ``APSARA_THEME`` > config > ``dark``."""
+    raw = (
+        getattr(args, "theme", None)
+        or os.environ.get("APSARA_THEME")
+        or getattr(getattr(config, "ui", None), "theme_mode", None)
+        or "dark"
+    )
+    try:
+        return normalize_theme_mode(str(raw))
+    except ValueError:
+        return "dark"
+
+
+def build_ui_theme(args: object, config: object) -> Theme:
+    """Build a ``Theme`` from Desktop palette tokens plus any ``[ui.theme]`` overrides."""
+    mode = resolve_theme_mode(args, config)
+    theme = Theme.from_palette(palette_for_mode(mode))
+    config_theme = getattr(config, "theme", None)
+    if config_theme is not None:
+        config_theme.apply_to(theme)
+    return theme
+
+
 def build_mode_line(ui: "ConsoleUI", options: "ResolvedOptions", current_model: str) -> str:
-    """
-    Mode, model and provider inside the composer, with subdued metadata.
-    """
+    """Mode, model and provider inside the composer, styled with Desktop tokens."""
+    p = _ui_palette(ui)
     mode, model_name, provider = mode_line_parts(options, current_model)
-    mode_color = {
-        "Dry-run": "38;2;247;200;100",
-        "Read-only": "38;2;240;170;90",
-    }.get(mode, "38;2;96;150;250")
+    mode_hex = {
+        "Dry-run": p.warning,
+        "Read-only": p.thinking,
+    }.get(mode, p.accent)
 
     parts = [
-        ui.style(mode, "1", mode_color),
+        ui.style(mode, "1", fg_ansi(mode_hex)),
         ui.dim("·"),
-        ui.style(model_name, "1", "38;2;225;230;242"),
+        ui.style(model_name, "1", fg_ansi(p.ink)),
     ]
     if provider:
-        parts.append(ui.dim(provider))
+        parts.append(ui.style(provider, fg_ansi(p.ink_muted)))
     return " ".join(parts)
 
 
 def build_scrolling_composer(
     ui: "ConsoleUI", options: "ResolvedOptions", current_model: str, columns: int
 ) -> tuple[str, str, str]:
-    """Compact inline composer with Apsara's blue, violet and green accents."""
+    """Compact inline composer styled with Desktop Khmer Dusk / Sandstone tokens."""
     from rich.text import Text
 
+    p = _ui_palette(ui)
     width = max(1, min(columns - 4, 84))
     pad = "  " if columns >= 5 else ""
-    border = ui.theme.border
-    continuation = pad + ui.style("▌", ui.theme.accent) + " "
-    prompt = "\n" + pad + ui.style("─" * width, border) + "\n" + continuation
+    continuation = pad + ui.style("▌", "1", fg_ansi(p.accent)) + " "
+    prompt = "\n" + pad + ui.style("─" * width, fg_ansi(p.border_strong)) + "\n" + continuation
     mode = Text.from_ansi(build_mode_line(ui, options, current_model))
     mode.truncate(max(1, width - 2), overflow="ellipsis")
     rendered = StringIO()
@@ -292,7 +332,7 @@ def build_scrolling_composer(
     Console(file=rendered, force_terminal=ui.use_color,
             color_system="truecolor" if ui.use_color else None, width=max(1, width - 2),
             height=1, legacy_windows=False).print(mode, end="", soft_wrap=True)
-    footer = pad + ui.style("▌", "38;2;190;150;250") + " " + rendered.getvalue()
+    footer = pad + ui.style("▌", fg_ansi(p.thinking)) + " " + rendered.getvalue()
     return prompt, footer, continuation
 
 
@@ -345,17 +385,23 @@ def build_model_rows(
     classic REPL's inline picker (chat.py) and the TUI's native in-app
     picker (tui.py) so both list exactly the same models.
     """
+    p = _ui_palette(ui)
     providers = providers_in_order()
+    tier_colors = {
+        "free": (fg_ansi(p.success), "free"),
+        "paid": (fg_ansi(p.accent), "paid"),
+        "local": (fg_ansi(p.thinking), "local"),
+    }
 
-    header_parts = [ui.badge("models", "15", "48;2;70;85;115")]
+    header_parts = [ui.badge("models", fg_ansi(p.accent_ink), bg_ansi(p.accent))]
     if filt:
-        header_parts.append(ui.style(f"filtered: {filt}", "38;2;200;210;230"))
+        header_parts.append(ui.style(f"filtered: {filt}", fg_ansi(p.ink_secondary)))
     else:
         total = len(MODELS)
         free_count = sum(1 for m in MODELS if m.tier in {"free", "local"})
         paid_count = sum(1 for m in MODELS if m.tier == "paid")
         header_parts.append(
-            ui.style(f"{total} models  ·  {free_count} free/local  ·  {paid_count} paid", "38;2;200;210;230")
+            ui.style(f"{total} models  ·  {free_count} free/local  ·  {paid_count} paid", fg_ansi(p.ink_secondary))
         )
 
     rows: list[tuple[str, Optional[str]]] = []
@@ -377,36 +423,36 @@ def build_model_rows(
             is_current = entry.model_id == current_model
             has_key    = is_key_available(entry)
             ctx        = format_context_window(entry.context_window)
-            tier_color, tier_label = _MODEL_TIER_COLOR.get(entry.tier, ("38;2;200;200;200", entry.tier))
+            tier_color, tier_label = tier_colors.get(entry.tier, (fg_ansi(p.ink_muted), entry.tier))
 
             if is_current:
-                status_icon = ui.style("●", "38;2;120;200;150")
+                status_icon = ui.style("●", "1", fg_ansi(p.accent))
             elif has_key or entry.tier == "local":
-                status_icon = ui.style("○", "38;2;140;170;200")
+                status_icon = ui.style("●", fg_ansi(p.success))
             else:
-                status_icon = ui.style("○", "38;2;120;100;90")
+                status_icon = ui.style("•", fg_ansi(p.ink_faint))
 
-            name_style = ("1", "38;2;220;225;240") if is_current else ("38;2;190;200;220",)
+            name_style = ("1", fg_ansi(p.ink)) if is_current else (fg_ansi(p.ink_secondary),)
             name_text  = ui.style(entry.display_name, *name_style)
             tier_badge = ui.style(f"[{tier_label}]", tier_color)
             ctx_text   = ui.dim(f"{ctx} ctx")
             lifecycle = model_lifecycle(entry)
 
             if has_key or entry.tier == "local":
-                key_text = ui.style("✓ key set", "38;2;120;200;150")
+                key_text = ui.style("✓ ready", fg_ansi(p.success))
             else:
-                key_text = ui.style(f"✗ needs {entry.env_var}", "38;2;220;120;100")
+                key_text = ui.style(f"✗ needs {entry.env_var}", fg_ansi(p.danger))
 
             aliases_hint = ""
             if entry.aliases:
                 aliases_hint = "  " + ui.dim("alias: " + ", ".join(entry.aliases[:3]))
 
             if entry.access_restriction:
-                health_text = ui.style("[access restricted]", "38;2;235;110;100")
+                health_text = ui.style("[access restricted]", fg_ansi(p.danger))
             elif lifecycle == "retired":
-                health_text = ui.style("[retired]", "38;2;235;110;100")
+                health_text = ui.style("[retired]", fg_ansi(p.danger))
             elif lifecycle in {"retiring", "deprecated"}:
-                health_text = ui.style(f"[{lifecycle}]", "38;2;247;200;100")
+                health_text = ui.style(f"[{lifecycle}]", fg_ansi(p.warning))
             else:
                 health_text = ""
 
@@ -418,7 +464,7 @@ def build_model_rows(
             provider_rows.append((line, entry.model_id if model_availability(entry)[0] else None))
 
         if provider_rows:
-            rows.append((ui.style(provider.upper(), "1", "38;2;190;200;220"), None))
+            rows.append((ui.style(provider.upper(), "1", fg_ansi(p.accent)), None))
             rows.extend(provider_rows)
 
     return header_parts, rows, shown_any
@@ -430,6 +476,7 @@ _HELP_SECTIONS: list[tuple[str, list[tuple[str, str, str]]]] = [
         ("/history", "", "Show recent conversation turns"),
         ("/details", "", "Reveal the agent's internal steps from the last turn"),
         ("/clear", "", "Clear the in-memory conversation history"),
+        ("/theme", "[dark|light|toggle]", "Switch Khmer Dusk (dark) / Angkor Sandstone (light)"),
         ("/mascot", "[on|off|still|animate]", "Show the mascot or control mascot motion"),
     ]),
     ("Models & keys", [
@@ -472,26 +519,28 @@ _HELP_SECTIONS: list[tuple[str, list[tuple[str, str, str]]]] = [
 
 
 def print_chat_help(ui: "ConsoleUI") -> None:
+    p = _ui_palette(ui)
     total = sum(len(cmds) for _, cmds in _HELP_SECTIONS)
-    # Column width from the widest "command args" pair, so descriptions align.
     col_w = max(len(f"{c} {a}".strip()) for _, cmds in _HELP_SECTIONS for c, a, _ in cmds) + 3
 
     ui.print_line()
     ui.print_line(
-        f"  {ui.badge('help', '15', '48;2;70;85;115')}  "
-        f"{ui.style(f'{total} commands', '38;2;200;210;230')}"
+        f"  {ui.badge('help', fg_ansi(p.accent_ink), bg_ansi(p.accent))}  "
+        f"{ui.style(f'{total} commands', fg_ansi(p.ink_secondary))}"
     )
     for section, cmds in _HELP_SECTIONS:
         ui.print_line()
-        ui.print_line(f"  {ui.style(section.upper(), '1', '38;2;190;200;220')}")
+        ui.print_line(f"  {ui.style(section.upper(), '1', fg_ansi(p.accent))}")
         for cmd, args, desc in cmds:
             plain = f"{cmd} {args}".strip()
             pad = " " * (col_w - len(plain))
-            cmd_styled = ui.style(cmd, "1", "38;2;180;210;255")
-            args_styled = f" {ui.style(args, '38;2;247;220;150')}" if args else ""
+            cmd_styled = ui.style(cmd, "1", fg_ansi(p.thinking))
+            args_styled = f" {ui.style(args, fg_ansi(p.accent))}" if args else ""
             ui.print_line(f"    {cmd_styled}{args_styled}{pad}{ui.dim(desc)}")
     ui.print_line()
-    ui.print_line(f"  {ui.dim('Esc+Enter newline  ·  ↑/↓ input history  ·  Tab completes /commands')}")
+    ui.print_line(
+        f"  {ui.dim('Ctrl+K palette  ·  Shift+Tab mode  ·  @file mention  ·  Esc+Enter newline')}"
+    )
     ui.print_line()
 
 
@@ -507,9 +556,10 @@ def handle_chat_command(
         turns = sum(1 for m in history if m.get("role") == "user")
         if turns > 0 and options.stateless:
             ui.warning(f"Stateless session — {turns} turn(s) will not be saved.")
+            p = _ui_palette(ui)
             ui.print_line(
-                f"  {ui.badge('↵  exit', '17', '48;2;80;170;140')}  "
-                f"{ui.badge('n  stay', '17', '48;2;200;100;80')}"
+                f"  {ui.badge('enter  exit', fg_ansi(p.accent_ink), bg_ansi(p.success))}  "
+                f"{ui.badge('n  stay', fg_ansi(p.ink), bg_ansi(p.subtle_strong))}"
             )
             key = ui.read_single_key()
             if key not in {"y", "Y", "\r", "\n", ""}:
@@ -519,6 +569,25 @@ def handle_chat_command(
 
     if command_text == "/help":
         print_chat_help(ui)
+        return True, current_model
+
+    if command_text == "/theme" or command_text.startswith("/theme "):
+        choice = command_text[len("/theme"):].strip().lower()
+        config_theme = getattr(config, "theme", None)
+        if not choice:
+            p = _ui_palette(ui)
+            ui.info(f"Theme: {p.name} ({p.mode})  ·  use /theme dark, /theme light, or /theme toggle")
+            return True, current_model
+        if choice == "toggle":
+            p = ui.toggle_theme_mode(config_theme=config_theme)
+            ui.success(f"Switched theme to {p.name} ({p.mode}).")
+            return True, current_model
+        try:
+            p = ui.set_theme_mode(choice, config_theme=config_theme)
+        except ValueError as exc:
+            ui.error(str(exc))
+            return True, current_model
+        ui.success(f"Switched theme to {p.name} ({p.mode}).")
         return True, current_model
 
     if command_text == "/mascot" or command_text.startswith("/mascot "):
@@ -757,10 +826,11 @@ def handle_chat_command(
         total_msgs = len(history)
         user_turns = sum(1 for m in history if m.get("role") == "user")
         turn_plural = "s" if user_turns != 1 else ""
+        p = _ui_palette(ui)
         ui.print_line()
         ui.print_line(
-            f"  {ui.badge('history', '15', '48;2;70;85;115')}  "
-            f"{ui.style(f'{user_turns} turn{turn_plural}  ·  {total_msgs} messages', '38;2;200;210;230')}"
+            f"  {ui.badge('history', fg_ansi(p.accent_ink), bg_ansi(p.accent))}  "
+            f"{ui.style(f'{user_turns} turn{turn_plural}  ·  {total_msgs} messages', fg_ansi(p.ink_secondary))}"
         )
         ui.print_line()
 
@@ -776,9 +846,9 @@ def handle_chat_command(
                 if len(content) > 74:
                     content = content[:71] + "…"
                 ui.print_line(
-                    f"  {ui.style(f'#{turn_num}', '1', '38;2;180;210;255')}"
-                    f"  {ui.style('you', '2', '38;2;130;140;160')}"
-                    f"  {ui.style(content, '38;2;230;228;224')}"
+                    f"  {ui.style(f'#{turn_num}', '1', fg_ansi(p.thinking))}"
+                    f"  {ui.style('you', '2', fg_ansi(p.ink_muted))}"
+                    f"  {ui.style(content, fg_ansi(p.ink))}"
                 )
                 i += 1
 
@@ -795,8 +865,8 @@ def handle_chat_command(
                             if len(reply) > 74:
                                 reply = reply[:71] + "…"
                             ui.print_line(
-                                f"    {ui.style('apsara', '2', '38;2;130;140;160')}"
-                                f"  {ui.style(reply, '38;2;210;208;204')}"
+                                f"    {ui.style('apsara', '2', fg_ansi(p.ink_muted))}"
+                                f"  {ui.style(reply, fg_ansi(p.ink_secondary))}"
                             )
                     i += 1
 
@@ -823,10 +893,11 @@ def handle_chat_command(
             trust_callback=ui.confirm_action,
         ):
             tools = get_agent_tools()
+        p = _ui_palette(ui)
         ui.print_line()
         ui.print_line(
-            f"  {ui.badge('tools', '15', '48;2;70;85;115')}  "
-            f"{ui.style(f'{len(tools)} enabled', '1', '38;2;200;210;230')}"
+            f"  {ui.badge('tools', fg_ansi(p.accent_ink), bg_ansi(p.accent))}  "
+            f"{ui.style(f'{len(tools)} enabled', '1', fg_ansi(p.ink_secondary))}"
         )
         ui.print_line()
         for tool in tools:
@@ -834,8 +905,8 @@ def handle_chat_command(
             name = fn.get("name", "unknown")
             desc = fn.get("description", "")
             ui.print_line(
-                f"  {ui.style('◆', '38;2;100;150;220')} "
-                f"{ui.style(name, '1', '38;2;180;210;255')}"
+                f"  {ui.style('•', fg_ansi(p.thinking))} "
+                f"{ui.style(name, '1', fg_ansi(p.ink))}"
             )
             if desc:
                 short_desc = desc[:86] + "…" if len(desc) > 86 else desc
@@ -889,13 +960,14 @@ def handle_chat_command(
         return True, current_model
 
     if command_text == "/model":
+        p = _ui_palette(ui)
         entry = lookup_model(current_model)
         if entry:
             ctx   = format_context_window(entry.context_window)
             has_k = is_key_available(entry)
-            key_s = ui.style("✓ key set", "38;2;120;200;150") if (has_k or entry.tier == "local") else ui.style(f"✗ needs {entry.env_var}", "38;2;220;120;100")
+            key_s = ui.style("✓ key set", fg_ansi(p.success)) if (has_k or entry.tier == "local") else ui.style(f"✗ needs {entry.env_var}", fg_ansi(p.danger))
             ui.info(
-                f"Current model: {ui.style(entry.display_name, '1', '38;2;220;225;240')}  "
+                f"Current model: {ui.style(entry.display_name, '1', fg_ansi(p.ink))}  "
                 f"{ui.dim(entry.model_id)}  {ui.dim(ctx + ' ctx')}  {key_s}"
             )
         else:
@@ -939,10 +1011,11 @@ def handle_chat_command(
             current_name = (
                 sanitize_session_name(options.session) if not options.stateless else None
             )
+            p = _ui_palette(ui)
             ui.print_line()
             ui.print_line(
-                f"  {ui.badge('sessions', '15', '48;2;70;85;115')}  "
-                f"{ui.style(f'{len(sessions)} saved', '38;2;200;210;230')}"
+                f"  {ui.badge('sessions', fg_ansi(p.accent_ink), bg_ansi(p.accent))}  "
+                f"{ui.style(f'{len(sessions)} saved', fg_ansi(p.ink_secondary))}"
             )
             ui.print_line()
             for path in sessions:
@@ -956,10 +1029,10 @@ def handle_chat_command(
                 except Exception:
                     msg_count, updated_at, model_name = 0, "?", "?"
                 size_kb = path.stat().st_size / 1024
-                current_marker = ui.style("  ← active", "38;2;120;200;150") if is_current else ""
+                current_marker = ui.style("  ← active", fg_ansi(p.success)) if is_current else ""
                 ui.print_line(
-                    f"  {ui.style('◆', '38;2;100;150;220')} "
-                    f"{ui.style(name, '1', '38;2;180;210;255')}"
+                    f"  {ui.style('•', fg_ansi(p.thinking))} "
+                    f"{ui.style(name, '1', fg_ansi(p.ink))}"
                     f"{current_marker}"
                 )
                 ui.print_line(
@@ -978,10 +1051,11 @@ def handle_chat_command(
                 ui.info("No saved sessions to clear.")
                 return True, current_model
 
+            p = _ui_palette(ui)
             ui.warning(f"This will permanently delete {len(sessions)} session file(s).")
             ui.print_line(
-                f"  {ui.badge('↵  confirm', '17', '48;2;80;170;140')}  "
-                f"{ui.badge('n  cancel', '17', '48;2;200;100;80')}"
+                f"  {ui.badge('enter  confirm', fg_ansi(p.accent_ink), bg_ansi(p.success))}  "
+                f"{ui.badge('n  cancel', fg_ansi(p.ink), bg_ansi(p.subtle_strong))}"
             )
             key = ui.read_single_key()
             if key not in {"y", "Y", "\r", "\n", ""}:
@@ -1010,10 +1084,11 @@ def handle_chat_command(
                 ui.error(f"Session '{target_name}' not found.")
                 return True, current_model
 
+            p = _ui_palette(ui)
             ui.warning(f"Delete session '{target_name}'?")
             ui.print_line(
-                f"  {ui.badge('↵  confirm', '17', '48;2;80;170;140')}  "
-                f"{ui.badge('n  cancel', '17', '48;2;200;100;80')}"
+                f"  {ui.badge('enter  confirm', fg_ansi(p.accent_ink), bg_ansi(p.success))}  "
+                f"{ui.badge('n  cancel', fg_ansi(p.ink), bg_ansi(p.subtle_strong))}"
             )
             key = ui.read_single_key()
             if key not in {"y", "Y", "\r", "\n", ""}:
@@ -1045,34 +1120,38 @@ def handle_chat_command(
             sanitize_session_name(options.session) if not options.stateless else "stateless"
         )
 
+        p = _ui_palette(ui)
         if pct < 70:
-            health_color = "38;2;120;200;150"
+            health_color = fg_ansi(p.success)
             health_label = "good"
         elif pct < 90:
-            health_color = "38;2;247;223;181"
+            health_color = fg_ansi(p.warning)
             health_label = "warn"
         else:
-            health_color = "38;2;255;168;168"
+            health_color = fg_ansi(p.danger)
             health_label = "critical"
 
         ui.print_line()
         ui.print_line(
-            f"  {ui.badge('status', '15', '48;2;70;85;115')}  "
-            f"{ui.style('Session Context', '1', '38;2;200;210;230')}"
+            f"  {ui.badge('status', fg_ansi(p.accent_ink), bg_ansi(p.accent))}  "
+            f"{ui.style('Session Context', '1', fg_ansi(p.ink))}"
         )
         ui.print_line()
-        
+
         # Governance flags
         if options.dry_run or options.read_only:
             flags = []
-            if options.dry_run: flags.append(ui.style("DRY-RUN", "1", "38;2;247;200;100"))
-            if options.read_only: flags.append(ui.style("READ-ONLY", "1", "38;2;220;120;100"))
+            if options.dry_run:
+                flags.append(ui.style("DRY-RUN", "1", fg_ansi(p.warning)))
+            if options.read_only:
+                flags.append(ui.style("READ-ONLY", "1", fg_ansi(p.thinking)))
             ui.print_line(f"  {ui.dim('  active   ')} {' '.join(flags)}")
 
-        ui.print_line(f"  {ui.dim('  model    ')} {ui.style(current_model, '38;2;188;218;255')}")
-        ui.print_line(f"  {ui.dim('  session  ')} {ui.style(session_label, '38;2;220;216;210')}")
-        ui.print_line(f"  {ui.dim('  turns    ')} {ui.style(str(turns), '38;2;220;216;210')}")
-        ui.print_line(f"  {ui.dim('  messages ')} {ui.style(str(msgs), '38;2;220;216;210')}")
+        ui.print_line(f"  {ui.dim('  model    ')} {ui.style(current_model, fg_ansi(p.thinking))}")
+        ui.print_line(f"  {ui.dim('  theme    ')} {ui.style(f'{p.name} ({p.mode})', fg_ansi(p.accent))}")
+        ui.print_line(f"  {ui.dim('  session  ')} {ui.style(session_label, fg_ansi(p.ink))}")
+        ui.print_line(f"  {ui.dim('  turns    ')} {ui.style(str(turns), fg_ansi(p.ink))}")
+        ui.print_line(f"  {ui.dim('  messages ')} {ui.style(str(msgs), fg_ansi(p.ink))}")
         window_note = f"  of {window:,} window" if window else "  (window unknown)"
         ui.print_line(
             f"  {ui.dim('  tokens   ')} "
@@ -1081,22 +1160,22 @@ def handle_chat_command(
         )
         ui.print_line(
             f"  {ui.dim('  cost     ')} "
-            f"{ui.style(ui.session_cost_label(), '38;2;120;200;150')} "
+            f"{ui.style(ui.session_cost_label(), fg_ansi(p.success))} "
             f"{ui.dim('(local estimate; provider dashboard is authoritative)')}"
         )
         ui.print_line(
             f"  {ui.dim('  usage    ')} "
-            f"{ui.style(f'in {ui._session_prompt_tokens:,} · out {ui._session_completion_tokens:,}', '38;2;220;216;210')}"
+            f"{ui.style(f'in {ui._session_prompt_tokens:,} · out {ui._session_completion_tokens:,}', fg_ansi(p.ink_secondary))}"
         )
         if ui._session_estimated_tokens:
             ui.print_line(
                 f"  {ui.dim('  estimated')} "
-                f"{ui.style(f'~{ui._session_estimated_tokens:,} input tokens · {ui._session_unreported_calls} unreported call(s)', '38;2;247;200;100')}"
+                f"{ui.style(f'~{ui._session_estimated_tokens:,} input tokens · {ui._session_unreported_calls} unreported call(s)', fg_ansi(p.warning))}"
             )
         if ui._session_cached_tokens or ui._session_cache_creation_tokens or ui._session_reasoning_tokens:
             ui.print_line(
                 f"  {ui.dim('  details  ')} "
-                f"{ui.style(f'cached {ui._session_cached_tokens:,} · cache write {ui._session_cache_creation_tokens:,} · reasoning {ui._session_reasoning_tokens:,}', '38;2;220;216;210')}"
+                f"{ui.style(f'cached {ui._session_cached_tokens:,} · cache write {ui._session_cache_creation_tokens:,} · reasoning {ui._session_reasoning_tokens:,}', fg_ansi(p.ink_secondary))}"
             )
         if ui.rate_limit_label():
             ui.print_line(f"  {ui.dim('  limits   ')} {ui.dim(ui.rate_limit_label())}")
@@ -1121,12 +1200,13 @@ def handle_chat_command(
         sub = command_text[len("/key"):].strip()
         keyed_providers = [p for p in providers_in_order() if provider_env_var(p)]
 
+        p = _ui_palette(ui)
         if sub in {"", "list"}:
             active = get_active_provider()
             ui.print_line()
             ui.print_line(
-                f"  {ui.badge('keys', '15', '48;2;70;85;115')}  "
-                f"{ui.style('Provider API keys', '38;2;200;210;230')}"
+                f"  {ui.badge('keys', fg_ansi(p.accent_ink), bg_ansi(p.accent))}  "
+                f"{ui.style('Provider API keys', fg_ansi(p.ink_secondary))}"
             )
             ui.print_line()
             for provider in keyed_providers:
@@ -1134,13 +1214,13 @@ def handle_chat_command(
                 in_store = get_provider_key(provider) is not None
                 in_env = bool(os.environ.get(env_var))
                 if in_store:
-                    icon, source = ui.style("●", "38;2;120;200;150"), "stored in ~/.apsara"
+                    icon, source = ui.style("●", fg_ansi(p.success)), "stored in ~/.apsara"
                 elif in_env:
-                    icon, source = ui.style("●", "38;2;140;190;240"), f"from env {env_var}"
+                    icon, source = ui.style("●", fg_ansi(p.thinking)), f"from env {env_var}"
                 else:
-                    icon, source = ui.style("○", "38;2;120;100;90"), "not set"
-                active_marker = ui.style("  ← active", "38;2;120;200;150") if provider == active else ""
-                name = ui.style(provider.ljust(11), "1", "38;2;220;225;240")
+                    icon, source = ui.style("•", fg_ansi(p.ink_faint)), "not set"
+                active_marker = ui.style("  ← active", fg_ansi(p.accent)) if provider == active else ""
+                name = ui.style(provider.ljust(11), "1", fg_ansi(p.ink))
                 ui.print_line(f"    {icon} {name}{ui.dim(source)}{active_marker}")
             ui.print_line()
             ui.print_line(f"  {ui.dim('/key set <provider> to add  ·  /key remove <provider> to delete')}")
@@ -1155,10 +1235,11 @@ def handle_chat_command(
 
             env_var = provider_env_var(provider)
             hint = KEY_HINTS.get(env_var)
+            p = _ui_palette(ui)
             ui.print_line()
             ui.print_line(
-                f"  {ui.style('?', '38;2;247;200;100')} "
-                f"Enter your {ui.style(provider, '1', '38;2;220;225;240')} API key "
+                f"  {ui.style('?', fg_ansi(p.accent))} "
+                f"Enter your {ui.style(provider, '1', fg_ansi(p.ink))} API key "
                 f"{ui.dim('(hidden — Enter to cancel)')}"
             )
             if hint and hint[1]:
@@ -1175,8 +1256,8 @@ def handle_chat_command(
             if not looks_valid:
                 ui.warning(f"That doesn't match the usual format. {message}")
                 ui.print_line(
-                    f"  {ui.badge('↵  save anyway', '17', '48;2;80;170;140')}  "
-                    f"{ui.badge('n  cancel', '17', '48;2;200;100;80')}"
+                    f"  {ui.badge('enter  save anyway', fg_ansi(p.accent_ink), bg_ansi(p.success))}  "
+                    f"{ui.badge('n  cancel', fg_ansi(p.ink), bg_ansi(p.subtle_strong))}"
                 )
                 if ui.read_single_key() not in {"y", "Y", "\r", "\n", ""}:
                     ui.info("Cancelled — no key saved.")
@@ -1371,11 +1452,8 @@ async def run_once(args: object, config: object) -> int:
     # Load stored API keys into environment so litellm can use them
     _load_stored_keys()
 
-    # Build theme from config overrides
-    theme = Theme()
-    config_theme = getattr(config, "theme", None)
-    if config_theme is not None:
-        config_theme.apply_to(theme)
+    # Build theme from Desktop tokens + config overrides
+    theme = build_ui_theme(args, config)
 
     ui = ConsoleUI(use_color=options.use_color, auto_approve=options.auto_approve, theme=theme)
     ui.mascot.configure(config.ui)
@@ -1412,11 +1490,8 @@ async def chat_loop(args: object, config: object) -> int:
     # Load stored API keys into environment so litellm can use them
     _load_stored_keys()
 
-    # Build theme from config overrides
-    theme = Theme()
-    config_theme = getattr(config, "theme", None)
-    if config_theme is not None:
-        config_theme.apply_to(theme)
+    # Build theme from Desktop tokens + config overrides
+    theme = build_ui_theme(args, config)
 
     ui = ConsoleUI(use_color=options.use_color, auto_approve=options.auto_approve, theme=theme)
     ui.mascot.configure(config.ui)
@@ -1448,13 +1523,14 @@ async def chat_loop(args: object, config: object) -> int:
         is_key_available(_model_entry) or _model_entry.tier == "local"
     )
 
-    # Keyboard hints, 'tab agents  ctrl+p commands' style.
-    _hints = [("/", "commands"), ("esc+enter", "newline"), ("↑↓", "history")]
+    # Keyboard hints, Desktop keycap style.
+    p = _ui_palette(ui)
+    _hints = [("/", "commands"), ("@file", "mention"), ("esc+enter", "newline"), ("↑↓", "history")]
     if _terminal < 64:
         _hints = [("/", "commands"), ("↑↓", "history")]
     _hints_plain = "   ".join(f"{key} {label}" for key, label in _hints)
     _hints_styled = "   ".join(
-        f"{ui.style(key, '1', '38;2;140;180;255')} {ui.dim(label)}" for key, label in _hints
+        f"{ui.style(key, '1', fg_ansi(p.accent))} {ui.dim(label)}" for key, label in _hints
     )
     ui.print_line(_center_pad(len(_hints_plain)) + _hints_styled)
 
@@ -1466,32 +1542,31 @@ async def chat_loop(args: object, config: object) -> int:
         ui.print_line(_center_pad(len(_resumed)) + ui.dim(_resumed))
         turn_count = prior_turns
 
-    # Tip line: '● Tip Run /key set … to add an AI provider and start coding'.
+    # Tip line styled in Desktop Gold + warm ink.
     _needs_setup = not _active_provider and _model_entry is not None and not _key_ok
     if _needs_setup:
         _tip_cmd = f"/key set {_model_entry.provider}"
         _tip_rest = "to add an AI provider and start coding"
-        _tip_plain = f"● Tip Run {_tip_cmd} {_tip_rest}"
+        _tip_plain = f"Tip  Run {_tip_cmd} {_tip_rest}"
         _tip_styled = (
-            f"{ui.style('●', '38;2;240;170;90')} {ui.style('Tip', '1', '38;2;240;170;90')} "
-            f"{ui.style('Run', '38;2;200;205;215')} {ui.style(_tip_cmd, '1', '38;2;225;230;242')} "
-            f"{ui.style(_tip_rest, '38;2;200;205;215')}"
+            f"{ui.style('Tip', '1', fg_ansi(p.accent))}  "
+            f"{ui.style('Run', fg_ansi(p.ink_secondary))} {ui.style(_tip_cmd, '1', fg_ansi(p.ink))} "
+            f"{ui.style(_tip_rest, fg_ansi(p.ink_secondary))}"
         )
     else:
-        _tip_rest = 'Ask anything — e.g. "What is the tech stack of this project?"'
-        _tip_plain = f"● Tip {_tip_rest}"
+        _tip_rest = 'Ask anything — or switch themes anytime with /theme light'
+        _tip_plain = f"Tip  {_tip_rest}"
         _tip_styled = (
-            f"{ui.style('●', '38;2;240;170;90')} {ui.style('Tip', '1', '38;2;240;170;90')} "
-            f"{ui.style(_tip_rest, '38;2;200;205;215')}"
+            f"{ui.style('Tip', '1', fg_ansi(p.accent))}  "
+            f"{ui.style(_tip_rest, fg_ansi(p.ink_secondary))}"
         )
     ui.print_line()
     ui.print_line(_center_pad(len(_tip_plain)) + _tip_styled)
 
-    # First-run guidance, styled like OpenCode's 'Getting started' card.
     if _needs_setup:
         _gs_w = min(_terminal - 8, 56)
         ui.print_line()
-        ui.print_line(f"  {ui.style('◇ Getting started', '1', '38;2;130;170;250')}")
+        ui.print_line(f"  {ui.style('Getting started', '1', fg_ansi(p.accent))}")
         ui.print_line()
         _gs_body = (
             "Apsara includes free-tier and local models so you can start "
@@ -1505,12 +1580,10 @@ async def chat_loop(args: object, config: object) -> int:
         _gs_cmd = f"/key set {_model_entry.provider}"
         _gs_gap = " " * max(_gs_w - len("Connect provider") - len(_gs_cmd), 2)
         ui.print_line(
-            f"    {ui.style('Connect provider', '1', '38;2;225;230;242')}"
-            f"{_gs_gap}{ui.style(_gs_cmd, '1', '38;2;180;210;255')}"
+            f"    {ui.style('Connect provider', '1', fg_ansi(p.ink))}"
+            f"{_gs_gap}{ui.style(_gs_cmd, '1', fg_ansi(p.thinking))}"
         )
 
-    # Keep the welcome footer to workspace and version; session details are
-    # available through /session rather than competing with the composer.
     from rich.text import Text
     _workspace = str(options.workspace_root)
     if options.workspace_root.is_relative_to(Path.home()):
@@ -1518,10 +1591,10 @@ async def chat_loop(args: object, config: object) -> int:
     _right_plain = f"v{__version__}"
     _path = Text(_workspace)
     _path.truncate(max(1, _terminal - len(_right_plain) - 9), overflow="ellipsis")
-    _left_plain = f"⌂ {_path.plain}"
+    _left_plain = f"● {_path.plain}"
     _gap = max(_terminal - len(_left_plain) - len(_right_plain) - 4, 2)
-    _left_styled = f"{ui.style('⌂', '38;2;240;190;110')} {ui.dim(_path.plain)}"
-    _right_styled = ui.style(_right_plain, '38;2;190;150;250')
+    _left_styled = f"{pixel_led(p.success, use_color=ui.use_color)} {ui.dim(_path.plain)}"
+    _right_styled = ui.style(_right_plain, fg_ansi(p.accent))
     ui.print_line()
     ui.print_line(f"  {_left_styled}{' ' * _gap}{_right_styled}")
 

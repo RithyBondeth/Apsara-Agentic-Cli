@@ -113,8 +113,9 @@ def test_welcome_paints_blank_regions_over_a_non_black_terminal(monkeypatch, tmp
                     await asyncio.sleep(.01)
                 assert all(bg != "terminal-profile" for row in output.cells for bg in row)
                 check_welcome_layout(has_art=columns > 80)
-                assert output.cells[0][0] == "0a0b10"
-                assert output.cells[rows - 2][columns - 1] == "0a0b10"
+                assert output.cells[0][0] == "12151e"
+                assert output.cells[rows - 3][columns - 1] == "12151e"
+                assert output.cells[rows - 1][columns - 1] == "0e1119"
                 output.columns, output.rows = ((80, 24) if columns > 80 else (133, 45))
                 captured["app"].invalidate()
                 for _ in range(100):
@@ -188,14 +189,14 @@ def test_composer_keeps_focus_across_submission_sidebar_toggle_and_resize(monkey
             pipe.send_text("\x1b[6~")
             await wait_for(lambda: any("line 79" in r for r in rows()))
             pipe.send_text("\x02")  # Ctrl+B toggles details while preserving the draft.
-            await wait_for(lambda: not any("◍ Context" in r for r in rows()))
+            await wait_for(lambda: not any("CONTEXT" in r for r in rows()))
             assert app.current_buffer.text == "pending draft"
 
             pipe.send_text("\x02")
-            await wait_for(lambda: any("◍ Context" in r for r in rows()))
+            await wait_for(lambda: any("CONTEXT" in r for r in rows()))
             size["columns"] = 80
             app.invalidate()
-            await wait_for(lambda: not any("◍ Context" in r for r in rows()))
+            await wait_for(lambda: not any("CONTEXT" in r for r in rows()))
             assert app.current_buffer.text == "pending draft"
             assert any("OpenCode Zen" in r for r in rows())
             pipe.send_text("\x04")
@@ -311,21 +312,21 @@ def test_mascot_tracks_live_turn_approval_resize_failure_and_interrupt(monkeypat
                 pipe.send_text("demo\r")
                 await visible("Apsara is thinking")
                 activity_row = next(row for row in rows() if "Apsara is thinking" in row)
-                assert activity_row.lstrip().startswith(("●", "*"))
+                assert activity_row.lstrip().startswith(("▪", "▫", "*"))
                 assert not any(char in activity_row for char in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
-                assert activity_row.index("Apsara is thinking") == 4
+                assert activity_row.index("Apsara is thinking") == 6
                 app = captured["app"]
                 size["columns"] = 80
                 app.invalidate()
                 for _ in range(200):
-                    if not any("◍ Context" in row for row in rows()):
+                    if not any("CONTEXT" in row for row in rows()):
                         break
                     await asyncio.sleep(.01)
                 await visible("Apsara is thinking")
-                assert not any("◍ Context" in row for row in rows())
+                assert not any("CONTEXT" in row for row in rows())
                 size["columns"] = 144
                 app.invalidate()
-                await visible("◍ Context")
+                await visible("CONTEXT")
                 gates[0].set()
                 await visible('reading "demo.py"')
                 gates[1].set()
