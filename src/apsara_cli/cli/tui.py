@@ -445,7 +445,7 @@ class _PlaceholderProcessor(Processor):
 def _shorten_path(path: str, width: int = 29) -> str:
     if len(path) <= width:
         return path
-    return "…" + path[-(width - 1):]
+    return "…" if width <= 1 else "…" + path[-(width - 1):]
 
 
 # Sidebar accent colors — one hue per section, plus tier/health colors.
@@ -564,7 +564,7 @@ def _sidebar_text(
         lines(f"   {ui.style(model_price_label(entry.model_id), _DIMTXT)}")
         lines(f"   {ui.style(format_context_window(entry.context_window) + ' ctx', _DIMTXT)}")
         lines(
-            f"   {ui.style('✓ key set', '38;2;120;200;150')}"
+            f"   {ui.style('Key configured', _DIMTXT)}"
             if key_ok
             else f"   {ui.style(f'✗ needs {entry.env_var}', '38;2;235;110;100')}"
         )
@@ -901,8 +901,8 @@ async def tui_loop(args: object, config: object) -> int:
     }
     approval_active = Condition(lambda: approval["active"])
 
-    from apsara_cli.cli.banner import banner_taglines, logo_width, small_logo_line, styled_logo_lines
-    _subtitle, _powered = banner_taglines(config)
+    from apsara_cli.cli.banner import banner_taglines, welcome_art
+    subtitle, _ = banner_taglines(config)
 
     # ── Layout ─────────────────────────────────────────────────────────────
 
@@ -944,6 +944,7 @@ async def tui_loop(args: object, config: object) -> int:
         always_hide_cursor=True,
         style="class:sidebar",
     )
+
     sidebar_shell = VSplit([
         Window(width=_PANEL_GUTTER, char=" ", style="class:sidebar"),
         sidebar_window,
@@ -970,9 +971,7 @@ async def tui_loop(args: object, config: object) -> int:
         multiline=True,
     )
     # ── Typing box (shared builder for the welcome and chat layouts) ──────
-    # A flat filled surface, colored left rail and mode/model inside the panel,
-    # matching the supplied OpenCode references without losing Apsara's palette.
-    _placeholder = _PlaceholderProcessor('Ask anything… "What is the tech stack of this project?"')
+    _placeholder = _PlaceholderProcessor("Describe a coding task…")
 
     def _make_input_box(input_height, width=None):
         control_window = Window(
@@ -1108,84 +1107,101 @@ async def tui_loop(args: object, config: object) -> int:
         status_bar,
     ])
 
-    # ── Welcome layout: everything vertically centered, OpenCode-style ─────
+    # ── Welcome layout ────────────────────────────────────────────────────
     from apsara_cli import __version__
 
-    box_dimension = lambda: Dimension.exact(_welcome_panel_width(ui.terminal_columns()))
+    def welcome_illustration() -> tuple[int, tuple[str, ...]]:
+        width = _welcome_panel_width(ui.terminal_columns())
+        return welcome_art(ui, width, ui.terminal_rows(), angkor=True)
+
+    def welcome_width() -> Dimension:
+        illustration_width, _ = welcome_illustration()
+        width = illustration_width if illustration_width >= 56 else _welcome_panel_width(ui.terminal_columns())
+        return Dimension.exact(width)
+
+    show_illustration = Condition(lambda: bool(welcome_illustration()[1]))
     welcome_box, welcome_input_window = _make_input_box(
-        Dimension(min=1, preferred=1, max=4), width=box_dimension
+        Dimension(min=1, preferred=1, max=4), width=welcome_width
     )
-
-    def _welcome_logo() -> ANSI:
-        return ANSI(
-            "\n".join(styled_logo_lines(ui, 0))
-            if ui.terminal_columns() >= logo_width() + 2 else small_logo_line(ui)
-        )
-
-    logo_window = Window(
-        FormattedTextControl(_welcome_logo, focusable=False),
-        height=lambda: 5 if ui.terminal_columns() >= logo_width() + 2 else 1,
-        align=WindowAlign.CENTER,
+    welcome_title = config.ui.welcome_title or "Apsara Agentic"
+    title_window = Window(
+        FormattedTextControl(ANSI(ui.style(welcome_title, "1", "38;2;250;216;143")), focusable=False),
+        wrap_lines=True,
+        dont_extend_height=True,
     )
     subtitle_window = Window(
-        FormattedTextControl(ANSI(ui.style(_subtitle, "38;2;168;172;205")), focusable=False),
+        FormattedTextControl(ANSI(ui.style(subtitle, "38;2;168;172;185")), focusable=False),
+        wrap_lines=True,
+        dont_extend_height=True,
+    )
+
+    hint_key = ("1", "38;2;140;180;255")
+    hints_window = Window(
+        FormattedTextControl(ANSI(
+            f"{ui.style('/', *hint_key)} {ui.style('commands', _DIMTXT)}   "
+            f"{ui.style('ctrl+p', *hint_key)} {ui.style('palette', _DIMTXT)}   "
+            f"{ui.style('↑↓', *hint_key)} {ui.style('history', _DIMTXT)}"
+        ), focusable=False),
         height=1,
+    )
+
+    entry = lookup_model(options.model)
+    notice = ""
+    if entry and entry.tier == "paid":
+        notice = f"Paid model · {model_price_label(options.model)} · funded {entry.provider} account required"
+    elif entry and entry.tier != "local" and not is_key_available(entry):
+        notice = "You’ll be prompted for a provider key on first use."
+
+    illustration_window = Window(
+        FormattedTextControl(lambda: ANSI("\n".join(welcome_illustration()[1])), focusable=False),
+        height=lambda: len(welcome_illustration()[1]),
         align=WindowAlign.CENTER,
     )
-    powered_window = Window(
-        FormattedTextControl(ANSI(ui.style(_powered, "38;2;200;166;110")), focusable=False),
+    scene_rule = Window(
+        FormattedTextControl(lambda: ANSI(ui.style(
+            "─" * welcome_width().preferred, "38;2;66;76;103"
+        )), focusable=False),
         height=1,
-        align=WindowAlign.CENTER,
     )
-    roomy_welcome = Condition(
-        lambda: ui.app is not None and ui.app.output.get_size().rows >= 28
-    )
+    welcome_panel = HSplit([
+        title_window,
+        ConditionalContainer(scene_rule, filter=show_illustration),
+        ConditionalContainer(illustration_window, filter=show_illustration),
+        ConditionalContainer(Window(height=1, char=" "), filter=show_illustration),
+        subtitle_window,
+        Window(height=1, char=" "),
+        welcome_box,
+        Window(height=1, char=" "),
+        hints_window,
+        ConditionalContainer(
+            Window(
+                FormattedTextControl(ANSI(ui.style(notice, "38;2;240;190;110")), focusable=False),
+                wrap_lines=True,
+                dont_extend_height=True,
+            ),
+            filter=Condition(lambda: bool(notice)),
+        ),
+    ], width=welcome_width)
 
-    _key = "1", "38;2;140;180;255"
-    hints_ansi = ANSI(
-        f"{ui.style('/', *_key)} {ui.style('commands', _DIMTXT)}   "
-        f"{ui.style('ctrl+p', *_key)} {ui.style('palette', _DIMTXT)}   "
-        f"{ui.style('↑↓', *_key)} {ui.style('history', _DIMTXT)}"
-    )
-    hints_row = VSplit([
-        Window(),
-        Window(FormattedTextControl(hints_ansi, focusable=False), width=box_dimension,
-               height=1, align=WindowAlign.RIGHT),
-        Window(),
-    ], height=1)
-
-    _entry = lookup_model(options.model)
-    _key_ok = _entry is None or is_key_available(_entry) or _entry.tier == "local"
-    if _entry and _entry.tier == "paid":
-        tip_ansi = ANSI(
-            ui.style(f"Paid model · {model_price_label(options.model)} · funded {_entry.provider} account required", '38;2;240;190;110')
-        )
-    elif not _key_ok:
-        tip_ansi = ANSI(
-            f"{ui.style('●', '38;2;240;170;90')} {ui.style('Tip', '1', '38;2;240;170;90')} "
-            f"{ui.style('Ask anything — your provider key will be requested securely on first use', '38;2;200;205;215')}"
-        )
-    else:
-        tip_ansi = ANSI(
-            f"{ui.style('●', '38;2;240;170;90')} {ui.style('Tip', '1', '38;2;240;170;90')} "
-            f"{ui.style('Ask anything, or type', '38;2;200;205;215')} "
-            f"{ui.style('/', '1', '38;2;225;230;242')} "
-            f"{ui.style('to browse commands', '38;2;200;205;215')}"
-        )
-    tip_window = Window(
-        FormattedTextControl(tip_ansi, focusable=False), height=1, align=WindowAlign.CENTER
-    )
-
-    _home = str(Path.home())
-    _ws = str(options.workspace_root)
-    _ws_display = "~" + _ws[len(_home):] if _ws.startswith(_home) else _ws
+    home = Path.home()
+    workspace = Path(options.workspace_root)
+    workspace_label = str(workspace)
+    if workspace.is_relative_to(home):
+        workspace_label = str(Path("~") / workspace.relative_to(home))
+    footer_label = config.ui.powered_by or f"v{__version__}"
     welcome_bar = VSplit([
         Window(
-            FormattedTextControl(ANSI(" " + ui.style(_ws_display, "38;2;240;190;110")), focusable=False),
+            FormattedTextControl(
+                lambda: ANSI(" " + ui.style(
+                    _shorten_path(workspace_label, width=max(1, ui.terminal_columns() - len(footer_label) - 3)),
+                    _DIMTXT,
+                )),
+                focusable=False,
+            ),
             height=1,
         ),
         Window(
-            FormattedTextControl(ANSI(ui.style("Apsara " + __version__, "38;2;190;150;250") + " "), focusable=False),
+            FormattedTextControl(ANSI(ui.style(footer_label + " ", _DIMTXT)), focusable=False),
             height=1,
             align=WindowAlign.RIGHT,
             dont_extend_width=True,
@@ -1193,17 +1209,8 @@ async def tui_loop(args: object, config: object) -> int:
     ], height=1)
 
     welcome_root = HSplit([
-        Window(height=Dimension(weight=2)),
-        logo_window,
-        Window(height=1, char=" "),
-        ConditionalContainer(subtitle_window, filter=roomy_welcome),
-        ConditionalContainer(powered_window, filter=roomy_welcome),
-        Window(height=2, char=" "),
-        VSplit([Window(), welcome_box, Window()]),
-        Window(height=1, char=" "),
-        hints_row,
-        Window(height=2, char=" "),
-        tip_window,
+        Window(height=lambda: Dimension.exact(1) if welcome_illustration()[1] else Dimension(weight=2)),
+        VSplit([Window(), welcome_panel, Window()]),
         Window(height=Dimension(weight=3)),
         welcome_bar,
     ])
@@ -1262,7 +1269,7 @@ async def tui_loop(args: object, config: object) -> int:
         "inputborder": "fg:#5a6cb4",
         "composer": f"bg:{PANEL_BACKGROUND_HEX}",
         "approvalaccent": "fg:#f0b35f bg:#0e1015",
-        "placeholder": "fg:#5a616e",
+        "placeholder": "fg:#8b91a0",
         "sidebar": f"bg:{PANEL_BACKGROUND_HEX}",
         "statusbar": "bg:#25243b",
         "overlay": "bg:#08090d",
@@ -1617,7 +1624,7 @@ async def tui_loop(args: object, config: object) -> int:
         if result == "always" and allows_blanket:
             ui.approve_all = True
         ui.set_mascot_state("working")
-        ui.start_spinner("Makor is working")
+        ui.start_spinner("Apsara is working")
         return result in {"approve", "always"}
 
     kb = KeyBindings()

@@ -29,7 +29,7 @@ except ImportError:
     msvcrt = None
 
 from apsara_cli.shared.text import format_rich_text_lines, truncate_text
-from apsara_cli.shared.mascot import Makor, ascii_required
+from apsara_cli.shared.mascot import ApsaraMascot, ascii_required
 
 
 # ── Terminal helpers ──────────────────────────────────────────────────────────
@@ -300,7 +300,7 @@ class ConsoleUI:
         self.approve_all = auto_approve
         self.typing_delay = typing_delay if sys.stdout.isatty() and not os.environ.get("CI") else 0.0
         self.theme = theme or DEFAULT_THEME
-        self.mascot = Makor()
+        self.mascot = ApsaraMascot()
 
         self.hidden_events: list[Any] = []
         self.latest_hidden_events: list[Any] = []
@@ -336,7 +336,7 @@ class ConsoleUI:
         self._run_budget: dict[str, Any] = {}
         self._budget_warning_shown = False
 
-        self.spinner_message = "Makor is working"
+        self.spinner_message = "Apsara is working"
         self.spinner_stop_event = threading.Event()
         self.spinner_thread: Optional[threading.Thread] = None
         self.spinner_lock = threading.Lock()
@@ -711,26 +711,26 @@ class ConsoleUI:
                 break
 
     def compose_activity_lines(self, frame_idx: int = 0) -> list[str]:
-        """Place the compact head directly beside the current activity text."""
+        """Show a single status line while the agent is active."""
         if not self.mascot.enabled:
             return [f"  {self.compose_spinner_line(frame_idx)}"]
         from rich.text import Text
 
-        head = self.mascot.render_head(color=self.use_color, ascii_only=ascii_required())
         message = self.spinner_message
         if self.mascot.state in {"waiting", "retrying", "verifying", "speaking"}:
-            message = self.mascot.label(ascii_only=True).split(" | ", 1)[1]
+            message = self.mascot.label()
         elapsed = time.monotonic() - self._spinner_start_time if self._spinner_start_time else 0
         text = Text(message, style="rgb(190,195,210)" if self.use_color else None)
         if elapsed >= 2 and self.mascot.state not in {"waiting", "retrying"}:
             text.append(f" {elapsed:.0f}s", style="rgb(130,125,140)" if self.use_color else None)
-        text.truncate(max(1, self.content_width() - 11), overflow="ellipsis")
-        if ascii_required():
-            text = Text(text.plain.replace("…", "."))
-        # Text aligns with the face on the lower of the two small icon rows.
-        label = self.style(text.plain, "38;2;190;195;210")
-        return ["  " + line + ("  " + label if index == 1 else "")
-                for index, line in enumerate(head)]
+        text.truncate(max(1, self.content_width() - 5), overflow="ellipsis")
+        plain_terminal = ascii_required()
+        active = self.mascot.state not in {"waiting", "retrying"}
+        pulse = active and self.mascot.animation and int(time.monotonic() * 2) % 2
+        dot = "*" if plain_terminal else "●"
+        color = "38;2;220;170;77" if not active or pulse else "38;2;141;119;78"
+        message = text.plain.replace("…", ".") if plain_terminal else text.plain
+        return [f"  {self.style(dot, color)} {self.style(message, '38;2;190;195;210')}"]
 
     def start_spinner(self, message: str) -> None:
         self.spinner_message = message
@@ -764,7 +764,7 @@ class ConsoleUI:
         with self.spinner_lock:
             self.spinner_message = action
 
-    def note_working(self, message: str = "Makor is working") -> None:
+    def note_working(self, message: str = "Apsara is working") -> None:
         if self.work_notice_shown:
             return
         self.start_spinner(message)
@@ -833,7 +833,7 @@ class ConsoleUI:
         import textwrap as _tw
         self.stop_spinner()
         bar = self.style("▌", "1", "38;2;235;110;100")
-        wrap_w = min(self.content_width(), 72)
+        wrap_w = min(self.content_width() - 4, 72)
 
         self.print_line()
         self.print_line(
@@ -848,11 +848,11 @@ class ConsoleUI:
                 self.print_line(f"  {bar} {self.style(line, '38;2;220;170;168')}")
         if tip:
             self.print_line(f"  {bar}")
-            self.print_line(
-                f"  {bar} {self.style('●', '38;2;240;170;90')} "
-                f"{self.style('Tip', '1', '38;2;240;170;90')} "
-                f"{self.style(tip, '38;2;228;214;196')}"
-            )
+            tip_lines = _tw.wrap(tip, width=max(1, wrap_w - 6)) or [""]
+            tip_label = self.style("● Tip", "1", "38;2;240;170;90")
+            self.print_line(f"  {bar} {tip_label} {self.style(tip_lines[0], '38;2;228;214;196')}")
+            for line in tip_lines[1:]:
+                self.print_line(f"  {bar}       {self.style(line, '38;2;228;214;196')}")
 
     def blocked(self, text: str) -> None:
         self.print_line()
@@ -1080,7 +1080,7 @@ class ConsoleUI:
 
     def begin_turn(self) -> None:
         self.stop_spinner()
-        self.spinner_message = "Makor is thinking"
+        self.spinner_message = "Apsara is thinking"
         self._spinner_start_time = time.monotonic()
         self.last_run_state = "running"
         self.mascot.begin_turn()

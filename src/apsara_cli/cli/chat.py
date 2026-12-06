@@ -430,7 +430,7 @@ _HELP_SECTIONS: list[tuple[str, list[tuple[str, str, str]]]] = [
         ("/history", "", "Show recent conversation turns"),
         ("/details", "", "Reveal the agent's internal steps from the last turn"),
         ("/clear", "", "Clear the in-memory conversation history"),
-        ("/mascot", "[on|off|still|animate]", "Show Makor or control mascot motion"),
+        ("/mascot", "[on|off|still|animate]", "Show the mascot or control mascot motion"),
     ]),
     ("Models & keys", [
         ("/model", "", "Show the current model"),
@@ -534,7 +534,7 @@ def handle_chat_command(
         elif choice:
             ui.error("Usage: /mascot [on|off|still|animate]")
             return True, current_model
-        ui.info(f"Makor is {'visible' if ui.mascot.enabled else 'hidden'} · "
+        ui.info(f"Mascot is {'visible' if ui.mascot.enabled else 'hidden'} · "
                 f"{'animated' if ui.mascot.animation else 'still'}.")
         ui._mascot_changed()
         return True, current_model

@@ -1,9 +1,9 @@
-"""Compile the approved RGBA artwork into dependency-free terminal pixels.
+"""Compile the approved RGBA sprite sheet into dependency-free terminal pixels.
 
 Run from the repository root with Python 3.10+:
-    python scripts/build_makor_sprite.py
+    python scripts/build_mascot_sprite.py
 
-The original PNG is preserved. Only the renderer's palette/grid data is built.
+The PNG stores the seven poses vertically in the order specified by STATES.
 """
 
 import hashlib
@@ -13,9 +13,11 @@ import zlib
 from pathlib import Path
 
 ASSETS = Path(__file__).resolve().parents[1] / "src/apsara_cli/shared/assets"
+STATES = ("idle", "thinking", "working", "verifying", "waiting", "success", "error")
 PALETTE = {
     "O": "#181c25", "G": "#fad88f", "H": "#c98e24",
-    "B": "#6096fa", "I": "#f5f1e9",
+    "B": "#6096fa", "I": "#f5f1e9", "P": "#f3b692", "D": "#090d15",
+    "R": "#ed6755", "S": "#e28ea8", "V": "#49b482",
 }
 
 
@@ -65,32 +67,36 @@ def rgba_pixels(data: bytes) -> tuple[int, int, list[bytearray]]:
 
 
 def main() -> None:
-    data = (ASSETS / "makor.png").read_bytes()
-    width, height, rows = rgba_pixels(data)
+    source = "apsara.png"
+    data = (ASSETS / source).read_bytes()
+    width, sheet_height, rows = rgba_pixels(data)
+    height, remainder = divmod(sheet_height, len(STATES))
+    if remainder or height == 0:
+        raise ValueError("Expected one equally sized frame per mascot state")
     colors = {key: tuple(bytes.fromhex(value[1:])) for key, value in PALETTE.items()}
-    grid_width = 96
-    grid_height = round(height * grid_width / width)
-    grid = []
-    for y in range(grid_height):
-        source_y = min(height - 1, int((y + .5) * height / grid_height))
-        cells = []
-        for x in range(grid_width):
-            source_x = min(width - 1, int((x + .5) * width / grid_width))
-            r, g, b, alpha = rows[source_y][source_x * 4:source_x * 4 + 4]
-            if alpha < 230:  # Ignore the generated export's faint edge halo.
-                cells.append(" ")
-            else:
-                cells.append(min(colors, key=lambda key: sum(
-                    (value - target) ** 2 for value, target in zip((r, g, b), colors[key])
-                )))
-        grid.append("".join(cells))
+    frames = {}
+    for index, state in enumerate(STATES):
+        grid = []
+        for row in rows[index * height:(index + 1) * height]:
+            cells = []
+            for x in range(0, len(row), 4):
+                r, g, b, alpha = row[x:x + 4]
+                if alpha < 160:
+                    cells.append(" ")
+                else:
+                    cells.append(min(colors, key=lambda key: sum(
+                        (value - target) ** 2 for value, target in zip((r, g, b), colors[key])
+                    )))
+            grid.append("".join(cells))
+        frames[state] = grid
     payload = {
-        "source": "makor.png", "source_sha256": hashlib.sha256(data).hexdigest(),
-        "width": grid_width, "height": grid_height, "palette": PALETTE, "pixels": grid,
+        "source": source, "source_sha256": hashlib.sha256(data).hexdigest(),
+        "width": width, "height": height, "palette": PALETTE,
+        "pixels": frames.pop("idle"), "states": frames,
     }
-    destination = ASSETS / "makor.json"
+    destination = ASSETS / "apsara.json"
     destination.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    print(f"Built {destination.name}: {grid_width} × {grid_height} terminal pixels")
+    print(f"Built {destination.name}: {len(STATES)} poses at {width} × {height} pixels")
 
 
 if __name__ == "__main__":

@@ -360,6 +360,7 @@ async def _run_agent_stream(
         while True:
             usage = {}
             stream_error = None
+            auth_error = False
             stream_timed_out = False
             active_model = model_candidates[active_model_index]
             from apsara_cli.cli.history import input_token_budget
@@ -489,6 +490,7 @@ async def _run_agent_stream(
 
                     elif etype == "stream_error":
                         stream_error = str(event["error"])
+                        auth_error = event.get("auth_error", False)
             except asyncio.CancelledError:
                 journal.transition(AgentRunState.CANCELLED, "Cancelled by user")
                 raise
@@ -531,7 +533,10 @@ async def _run_agent_stream(
                 yield json.dumps({"type": "status", "message": f"{previous} unavailable — falling back to {run.model}."})
                 continue
             journal.transition(AgentRunState.FAILED, stream_error)
-            yield json.dumps({"type": "error", "message": f"LLM Connection Error: {stream_error}"})
+            failure = {"type": "error", "message": f"LLM Connection Error: {stream_error}"}
+            if auth_error:
+                failure.update(auth_error=True, model=active_model)
+            yield json.dumps(failure)
             return
 
         if usage:
