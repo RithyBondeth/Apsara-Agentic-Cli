@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import textwrap
 import threading
 import time
@@ -78,6 +79,7 @@ from apsara_cli.engine.models import (
     model_availability,
     model_price_label,
 )
+from apsara_cli.shared import activity
 from apsara_cli.shared.mascot import ascii_required
 from apsara_cli.shared.theme import (
     GitStatusCache,
@@ -93,8 +95,10 @@ from apsara_cli.shared.theme import (
 )
 from apsara_cli.shared.ui import (
     ConsoleUI,
+    _fmt_elapsed,
     action_allows_blanket_approval,
     describe_action,
+    error_rows,
     highlight_prompt_tokens,
     terminal_width,
 )
@@ -174,6 +178,19 @@ class TurnController:
         return True
 
 
+class _ErrorCard:
+    """An error shown as a solid tinted card, re-laid out on resize or theme change."""
+
+    __slots__ = ("title", "detail", "rows", "rendered_key", "rendered_lines")
+
+    def __init__(self, title: str, detail: str, rows: list[tuple[str, str]]) -> None:
+        self.title = title
+        self.detail = detail
+        self.rows = rows
+        self.rendered_key: Optional[tuple[int, str]] = None
+        self.rendered_lines: list[str] = []
+
+
 class _ResponsiveCard:
     """Semantic transcript entry rendered at the pane's current width and theme."""
 
@@ -195,8 +212,90 @@ class _ResponsiveCard:
         self.rendered_lines: list[str] = []
 
 
+_TOOL_TARGET_KEYS = (
+    "path", "file_path", "command", "query", "pattern", "search_term",
+    "url", "src", "directory", "phase", "name",
+)
+
+
+def _tool_target(arguments: dict[str, Any]) -> str:
+    """The one argument that says what a tool call is about (a path, a command...)."""
+    for key in _TOOL_TARGET_KEYS:
+        value = arguments.get(key)
+        if isinstance(value, str) and value.strip():
+            return " ".join(value.split())
+    return ""
+
+
+def _clip(text: str, width: int) -> str:
+    if width <= 0:
+        return ""
+    if len(text) <= width:
+        return text
+    return text[: max(0, width - 1)] + ("." if ascii_required() else "…")
+
+
+class _ToolEntry:
+    __slots__ = ("name", "target", "status", "summary")
+
+    def __init__(self, name: str, target: str) -> None:
+        self.name = name
+        self.target = target
+        self.status = "running"  # running | ok | failed
+        self.summary = ""
+
+
+class _ToolGroup:
+    """Consecutive tool calls in one turn, shown like Desktop's "Used N tools" card."""
+
+    def __init__(self) -> None:
+        self.entries: list[_ToolEntry] = []
+
+    def running(self, name: str) -> Optional[_ToolEntry]:
+        return next((e for e in self.entries if e.status == "running" and e.name == name), None)
+
+
+class _TurnHeader:
+    __slots__ = ("timestamp",)
+
+    def __init__(self) -> None:
+        self.timestamp = datetime.now().strftime("%I:%M").lstrip("0")
+
+
+class _TurnFooter:
+    """Desktop's turn action bar: outcome, elapsed time, tool count."""
+
+    __slots__ = ("outcome", "elapsed", "tools", "steps", "model_label", "reason", "checkpoint", "changes")
+
+    def __init__(
+        self,
+        outcome: str,
+        elapsed: str,
+        tools: int = 0,
+        steps: int = 0,
+        model_label: Optional[str] = None,
+        reason: str = "",
+        checkpoint: str = "",
+        changes: Optional[list[dict[str, Any]]] = None,
+    ) -> None:
+        self.checkpoint = checkpoint
+        self.changes = changes or []
+        self.outcome = outcome
+        self.elapsed = elapsed
+        self.tools = tools
+        self.steps = steps
+        self.model_label = model_label
+        self.reason = reason
+
+
+_INLINE_CODE = re.compile(r"`([^`\n]+)`")
+
+
 class TuiConsoleUI(ConsoleUI):
     """ConsoleUI backend for the full-screen Desktop-aligned TUI."""
+
+    # Verification lands in the turn footer, not as a separate notice.
+    turn_footer_reports_verification = True
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -210,6 +309,12 @@ class TuiConsoleUI(ConsoleUI):
         self.native_confirmation_handler = None
         self._theme_change_callbacks: list[Callable[[], None]] = []
         self._ambient_phase: float = 0.0
+        self._header_pending = False
+        self._open_tools: Optional[_ToolGroup] = None
+        self._last_answer: Optional[_ResponsiveCard] = None
+        self._turn_tool_count = 0
+        # Files Apsara touched this session, path -> created|modified|deleted.
+        self.session_changes: dict[str, str] = {}
 
     def content_width(self, fallback: Optional[int] = None) -> int:
         """Use the full conversation pane, stopping at the sidebar."""
@@ -269,7 +374,8 @@ class TuiConsoleUI(ConsoleUI):
     async def _mascot_loop(self) -> None:
         """Paint living mascot motion and calm welcome topography drift."""
         while True:
-            await asyncio.sleep(0.25)
+            busy = self.mascot.state in activity.ACTIVE_STATES or self.mascot.state == "success"
+            await asyncio.sleep(0.1 if busy else 0.25)
             if self.mascot.animation:
                 self._ambient_phase += 0.25
                 if self.mascot.enabled:
@@ -282,7 +388,20 @@ class TuiConsoleUI(ConsoleUI):
             super().print_line(text)
             return
         self._stop_spinner_tick()
+        # A notice ends the current tool group; later calls start a new one.
+        self._open_tools = None
         self.lines.extend(text.split("\n") if text else [""])
+        self._invalidate()
+
+    def error_panel(self, title, detail="", tip="", actions=None) -> None:
+        if self._passthrough or self.app is None:
+            super().error_panel(title, detail, tip, actions)
+            return
+        self.stop_spinner()
+        self._stop_spinner_tick()
+        self._open_tools = None
+        self.lines.append("")
+        self.lines.append(_ErrorCard(title, detail, error_rows(tip, actions)))
         self._invalidate()
 
     def _user_card_lines(self, card: "_ResponsiveCard", width: int) -> list[str]:
@@ -316,7 +435,11 @@ class TuiConsoleUI(ConsoleUI):
             fg_code = color or fg_ansi(p.ink)
             return f"  {bar}{self.style(gutter + padded + gutter, fg_code, bubble_bg)}"
 
+        # Desktop's user bubble: the prompt alone, its time tucked into the
+        # first row's right edge when there is room.
+        stamp = card.timestamp
         lines = [card_line()]
+        first = True
         for raw in card.text.split("\n"):
             wrapped = textwrap.wrap(
                 raw,
@@ -333,12 +456,139 @@ class TuiConsoleUI(ConsoleUI):
                     base_fg=fg_ansi(p.ink),
                     bg_code=bubble_bg,
                 )
+                room = inner_width - len(clipped)
+                if first and room >= len(stamp) + 3:
+                    highlighted += self.style(" " * (room - len(stamp)), bubble_bg)
+                    highlighted += self.style(stamp, fg_ansi(p.ink_faint), bubble_bg)
+                first = False
                 lines.append(card_line(styled=highlighted))
-        lines.extend([
-            card_line(),
-            card_line(f"you  {card.timestamp}", color=f"2;{fg_ansi(p.ink_faint)}"),
-            card_line(),
-        ])
+        lines.append(card_line())
+        return lines
+
+    # ── Desktop-aligned assistant turn pieces ────────────────────────────
+
+    def _answer_lines(self, text: str, width: int) -> list[str]:
+        """An assistant answer sits on the canvas like Desktop's, no card."""
+        body_width = max(1, width - 4)
+        return [f"    {line}" for line in self.markdown_lines(text, body_width)]
+
+    def _narration_lines(self, text: str, width: int) -> list[str]:
+        """Text sent alongside tool calls reads as quiet thinking, not an answer."""
+        p = self.palette
+        rail = self.style("│", fg_ansi(p.border_strong))
+        body_width = max(1, width - 6)
+        out: list[str] = []
+        for raw in text.strip().split("\n"):
+            for seg in textwrap.wrap(raw, width=body_width) or [""]:
+                styled = ""
+                last = 0
+                for match in _INLINE_CODE.finditer(seg):
+                    styled += self.style(seg[last:match.start()], fg_ansi(p.ink_muted))
+                    styled += self.style(match.group(1), fg_ansi(p.ink_secondary))
+                    last = match.end()
+                styled += self.style(seg[last:], fg_ansi(p.ink_muted))
+                out.append(f"    {rail} {styled}")
+        return out
+
+    def _turn_header_lines(self, header: _TurnHeader) -> list[str]:
+        p = self.palette
+        glyph = "*" if ascii_required() else "◆"
+        return [
+            f"  {self.style(glyph, fg_ansi(p.accent))} "
+            f"{self.style('Apsara', '1', fg_ansi(p.ink))}  "
+            f"{self.style(header.timestamp, fg_ansi(p.ink_faint))}"
+        ]
+
+    def _tool_group_lines(self, group: _ToolGroup, width: int) -> list[str]:
+        p = self.palette
+        plain = ascii_required()
+        entries = group.entries
+        failed = sum(1 for e in entries if e.status == "failed")
+        running = [e for e in entries if e.status == "running"]
+        waiting = self.mascot.state == "waiting"
+
+        if running:
+            frame = self._spinner_frame or ("*" if plain else "●")
+            head_glyph = self.style(frame, fg_ansi(p.warning if waiting else p.thinking))
+            verb = "Waiting on" if waiting else "Running"
+            head = self.style(f"{verb} {running[-1].name}", fg_ansi(p.ink_secondary))
+        else:
+            head_glyph = self.style("*" if plain else "▪", fg_ansi(p.danger if failed else p.success))
+            noun = "tool" if len(entries) == 1 else "tools"
+            head = self.style(f"Used {len(entries)} {noun}", fg_ansi(p.ink_muted))
+        if failed:
+            head += self.style(" · ", fg_ansi(p.ink_faint)) + self.style(f"{failed} failed", fg_ansi(p.danger))
+        lines = [f"    {head_glyph} {head}"]
+
+        name_w = min(18, max(len(e.name) for e in entries))
+        avail = max(8, width - 8 - name_w - 2)
+        target_w = min(30, max((len(e.target) for e in entries), default=0))
+        target_w = min(target_w, max(0, avail // 2))
+        for entry in entries:
+            if entry.status == "ok":
+                mark = self.style("+" if plain else "✓", fg_ansi(p.success))
+            elif entry.status == "failed":
+                mark = self.style("!" if plain else "■", fg_ansi(p.danger))
+            else:
+                mark = self.style(self._spinner_frame or ("o" if plain else "○"), fg_ansi(p.warning if waiting else p.thinking))
+            name = self.style(_clip(entry.name, name_w).ljust(name_w), fg_ansi(p.ink))
+            row = f"      {mark} {name}  "
+            used = 0
+            if target_w:
+                row += self.style(_clip(entry.target, target_w).ljust(target_w), fg_ansi(p.ink_secondary)) + "  "
+                used = target_w + 2
+            note_w = max(0, avail - used)
+            if entry.status == "running":
+                note = "awaiting your approval" if waiting and entry is running[-1] else ""
+                row += self.style(_clip(note, note_w), fg_ansi(p.warning))
+            else:
+                color = p.danger if entry.status == "failed" else p.ink_faint
+                row += self.style(_clip(entry.summary, note_w), fg_ansi(color))
+            lines.append(row.rstrip())
+        return lines
+
+    def _turn_footer_lines(self, footer: _TurnFooter, width: int) -> list[str]:
+        p = self.palette
+        plain = ascii_required()
+        glyph, note, color = {
+            "completed_verified": ("+" if plain else "✓", "Verified", p.success),
+            "completed_unverified": ("*" if plain else "●", "Changes applied · not verified", p.warning),
+            "blocked": ("#" if plain else "■", "Action declined", p.warning),
+            "failed": ("!" if plain else "■", "Turn failed", p.danger),
+            "cancelled": ("#" if plain else "■", "Stopped", p.ink_muted),
+        }.get(footer.outcome, ("*" if plain else "◆", "Done", p.accent))
+        meta = [footer.elapsed]
+        if footer.tools:
+            meta.append(f"{footer.tools} tool" + ("" if footer.tools == 1 else "s"))
+        if footer.model_label:
+            meta.append(footer.model_label)
+        if footer.steps:
+            meta.append("/details")
+        line = (
+            f"    {self.style(glyph, '1', fg_ansi(color))} "
+            f"{self.style(note, fg_ansi(color))}"
+            f"{self.style('  ' + ' · '.join(meta), fg_ansi(p.ink_faint))}"
+        )
+        lines = [line]
+        if footer.reason and footer.outcome in {"completed_verified", "completed_unverified"}:
+            lines.append(f"      {self.style(_clip(footer.reason, max(8, width - 8)), fg_ansi(p.ink_faint))}")
+        if footer.changes:
+            marks = {"created": ("+", p.success), "deleted": ("-", p.danger)}
+            shown = footer.changes[:6]
+            for change in shown:
+                action = str(change.get("action") or "modified")
+                mark, color = marks.get(action, ("~", p.warning))
+                path = _clip(str(change.get("path") or ""), max(8, width - 12))
+                lines.append(
+                    f"      {self.style(mark, fg_ansi(color))} {self.style(path, fg_ansi(p.ink_secondary))}"
+                )
+            if len(footer.changes) > len(shown):
+                lines.append(f"        {self.style(f'+{len(footer.changes) - len(shown)} more · /diff', fg_ansi(p.ink_faint))}")
+            if footer.checkpoint:
+                lines.append(
+                    f"      {self.style('/undo-turn ' + footer.checkpoint, fg_ansi(p.ink_muted))}"
+                    f"{self.style('  to roll these back', fg_ansi(p.ink_faint))}"
+                )
         return lines
 
     def rendered_lines(self) -> list[str]:
@@ -346,19 +596,30 @@ class TuiConsoleUI(ConsoleUI):
         rendered: list[str] = []
         card_width = max(_MIN_CARD_PANEL_WIDTH, self.content_width() - 3)
         mode = self.palette.mode
-        for item in self.lines:
+        for item in list(self.lines):
             if isinstance(item, _ResponsiveCard):
                 if item.rendered_width != card_width or item.rendered_mode != mode:
-                    item.rendered_lines = (
-                        self._user_card_lines(item, card_width)
-                        if item.role == "user"
-                        else self._markdown_card_lines(
-                            item.text, width=card_width, timestamp=item.timestamp
-                        )
-                    )
+                    if item.role == "user":
+                        item.rendered_lines = self._user_card_lines(item, card_width)
+                    elif item.role == "narration":
+                        item.rendered_lines = self._narration_lines(item.text, card_width)
+                    else:
+                        item.rendered_lines = self._answer_lines(item.text, card_width)
                     item.rendered_width = card_width
                     item.rendered_mode = mode
                 rendered.extend(item.rendered_lines)
+            elif isinstance(item, _ErrorCard):
+                key = (card_width, mode)
+                if item.rendered_key != key:
+                    item.rendered_lines = self.error_card_lines(item.title, item.detail, item.rows, card_width)
+                    item.rendered_key = key
+                rendered.extend(item.rendered_lines)
+            elif isinstance(item, _ToolGroup):
+                rendered.extend(self._tool_group_lines(item, card_width))
+            elif isinstance(item, _TurnHeader):
+                rendered.extend(self._turn_header_lines(item))
+            elif isinstance(item, _TurnFooter):
+                rendered.extend(self._turn_footer_lines(item, card_width))
             else:
                 rendered.extend(str(item).split("\n"))
         return rendered
@@ -369,6 +630,136 @@ class TuiConsoleUI(ConsoleUI):
             return
         self.lines.append(_ResponsiveCard("assistant", text))
         self._invalidate()
+
+    # ── Turn structure: header, narration, tool groups, footer ──────────
+
+    def _live(self) -> bool:
+        return not self._passthrough and self.app is not None
+
+    def _ensure_turn_header(self) -> None:
+        if self._header_pending:
+            self._header_pending = False
+            self.lines.extend(["", _TurnHeader()])
+
+    def begin_turn(self) -> None:
+        super().begin_turn()
+        self._header_pending = True
+        self._open_tools = None
+        self._last_answer = None
+        self._turn_tool_count = 0
+        self._turn_changes: tuple[str, list[dict[str, Any]]] = ("", [])
+        self.verification_reason = ""
+
+    def assistant(self, text: str) -> None:
+        if not self._live():
+            super().assistant(text)
+            return
+        self._thought_pending = False
+        self._ensure_turn_header()
+        self._open_tools = None
+        card = _ResponsiveCard("assistant", text)
+        self.lines.extend(["", card])
+        self._last_answer = card
+        self._invalidate()
+
+    def on_agent_event(self, event: dict[str, Any]) -> None:
+        super().on_agent_event(event)
+        if self._live() and event.get("type") == "tool_call":
+            args = event.get("arguments")
+            self._tool_started(
+                str(event.get("name") or "tool"),
+                args if isinstance(args, dict) else {},
+            )
+
+    def _tool_started(self, name: str, arguments: dict[str, Any]) -> _ToolEntry:
+        self._ensure_turn_header()
+        # Text that arrived with tool calls was narration, not the answer.
+        answer = self._last_answer
+        if answer is not None and answer.role == "assistant":
+            answer.role = "narration"
+            answer.rendered_width = None
+        self._last_answer = None
+        group = self._open_tools
+        if group is None:
+            group = _ToolGroup()
+            self.lines.extend(["", group])
+            self._open_tools = group
+        entry = _ToolEntry(name, _tool_target(arguments))
+        group.entries.append(entry)
+        self._turn_tool_count += 1
+        self._invalidate()
+        return entry
+
+    def tool_result_activity(self, tool_name: str, success: bool, summary: str) -> None:
+        if not self._live():
+            super().tool_result_activity(tool_name, success, summary)
+            return
+        group = self._open_tools
+        entry = group.running(tool_name) if group is not None else None
+        if entry is None:
+            entry = self._tool_started(tool_name, {})
+        entry.status = "ok" if success else "failed"
+        entry.summary = summary
+        if success and entry.target and _is_edit_tool(tool_name):
+            # Live hint; the checkpoint manifest corrects the action at turn end.
+            self.session_changes.setdefault(entry.target, "modified")
+        self._invalidate()
+
+    def report_turn_changes(self, checkpoint_id: str, changes: list[dict[str, Any]]) -> None:
+        if not self._live():
+            super().report_turn_changes(checkpoint_id, changes)
+            return
+        self._turn_changes = (checkpoint_id, list(changes))
+        self.note_session_changes(changes)
+
+    def note_session_changes(self, changes: list[dict[str, Any]]) -> None:
+        for change in changes:
+            path = str(change.get("path") or "")
+            if not path:
+                continue
+            action = str(change.get("action") or "modified")
+            if action == "deleted" and self.session_changes.get(path) == "created":
+                self.session_changes.pop(path)  # made and removed again: no net change
+            elif self.session_changes.get(path) == "created" and action == "modified":
+                continue
+            else:
+                self.session_changes[path] = action
+
+    def append_turn_footer(self, outcome: str, model_label: Optional[str] = None) -> None:
+        started = getattr(self, "_turn_started_at", None) or time.monotonic()
+        checkpoint, changes = getattr(self, "_turn_changes", ("", []))
+        self._turn_changes = ("", [])
+        self._open_tools = None
+        self.lines.extend([
+            "",
+            _TurnFooter(
+                outcome,
+                _fmt_elapsed(time.monotonic() - started),
+                tools=self._turn_tool_count,
+                steps=len(self.current_turn_hidden_events),
+                model_label=model_label,
+                reason=getattr(self, "verification_reason", ""),
+                checkpoint=checkpoint,
+                changes=changes,
+            ),
+        ])
+        self._invalidate()
+
+    def finish_turn(self, model_label: Optional[str] = None, mode: str = "Build") -> None:
+        if not self._live():
+            super().finish_turn(model_label=model_label, mode=mode)
+            return
+        self.stop_spinner()
+        self.mascot.finish_turn(self._turn_outcome, getattr(self, "last_run_state", "completed"))
+        self._mascot_changed()
+        self.latest_hidden_events = list(self.current_turn_hidden_events)
+        if self._turn_outcome == "error":
+            outcome = "failed"
+        elif self._turn_outcome == "blocked":
+            outcome = "blocked"
+        else:
+            outcome = str(getattr(self, "last_run_state", "") or "completed")
+        self.append_turn_footer(outcome, model_label)
 
     def _print_typed(self, prefix: str, content: str, color_code: str, delay: float) -> None:
         if self._passthrough or self.app is None:
@@ -521,31 +912,81 @@ def _mascot_state_color(ui: ConsoleUI) -> str:
     }.get(ui.mascot.state, p.accent)
 
 
-def _sidebar_section(ui: ConsoleUI, title: str, accent_hex: str) -> list[str]:
-    """Desktop-inspired sidebar section with pixel-stippled divider and clean editorial header."""
-    p = ui.palette
-    plain = ascii_required()
-    rule = pixel_divider(_SIDEBAR_CONTENT_WIDTH - 2, p, bg_hex=p.sidebar, use_color=ui.use_color, ascii_only=plain)
-    header = f" {ui.style(title.upper(), '1', fg_ansi(accent_hex))}"
-    return [f" {rule}", header]
+def _compact_count(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M".replace(".0M", "M")
+    if n >= 1000:
+        return f"{n / 1000:.1f}k".replace(".0k", "k")
+    return str(n)
 
 
-def _meter(ui: ConsoleUI, pct: int, width: int = 12) -> str:
-    """Desktop-tuned usage meter using universal crisp pixel blocks."""
+def _line_meter(ui: ConsoleUI, fraction: float, width: int) -> str:
+    """A thin line meter: coloured progress over a quiet track."""
     p = ui.palette
-    filled = max(0, min(width, round(pct / 100 * width)))
-    if pct < 70:
-        color = fg_ansi(p.success)
-    elif pct < 90:
-        color = fg_ansi(p.warning)
-    else:
-        color = fg_ansi(p.danger)
-    empty_color = fg_ansi(p.border_strong)
-    if ascii_required():
-        bar = ui.style("#" * filled, color) + ui.style("-" * (width - filled), empty_color)
-    else:
-        bar = ui.style("█" * filled, color) + ui.style("░" * (width - filled), empty_color)
-    return f"{bar} {ui.style(f'{pct}%', '1', color)}"
+    fraction = max(0.0, min(1.0, fraction))
+    filled = round(fraction * width)
+    if fraction > 0 and filled == 0:
+        filled = 1
+    color = p.success if fraction < 0.7 else (p.warning if fraction < 0.9 else p.danger)
+    glyph = "=" if ascii_required() else "━"
+    track = "-" if ascii_required() else "━"
+    return ui.style(glyph * filled, fg_ansi(color)) + ui.style(track * (width - filled), fg_ansi(p.border))
+
+
+def _sidebar_header(ui: ConsoleUI, title: str) -> str:
+    """Desktop's quiet section header: small label and a hairline to the edge."""
+    p = ui.palette
+    label = title.upper()
+    rule_w = max(2, _SIDEBAR_CONTENT_WIDTH - len(label) - 4)
+    rule = ("-" if ascii_required() else "─") * rule_w
+    return f" {ui.style(label, '1', fg_ansi(p.ink_faint))} {ui.style(rule, fg_ansi(p.border))}"
+
+
+_EDIT_TOOL_WORDS = ("edit", "write", "replace", "create", "patch", "move", "delete")
+_PLAN_PHASES = ("explore", "implement", "verify", "review")
+
+
+def _is_edit_tool(name: str) -> bool:
+    lowered = name.lower()
+    return any(word in lowered for word in _EDIT_TOOL_WORDS)
+
+
+def _sidebar_status(ui: TuiConsoleUI) -> list[str]:
+    """One line for what Apsara is doing, and the running tool under it."""
+    p = ui.palette
+    state = ui.mascot.state
+    color = _mascot_state_color(ui)
+    led = pixel_led(color, use_color=ui.use_color, ascii_only=ascii_required())
+    if state in activity.ACTIVE_STATES:
+        verb, detail, _tool = _activity_state(ui)
+        started = getattr(ui, "_turn_started_at", None) or time.monotonic()
+        secs = int(time.monotonic() - started)
+        clock = f"{secs}s" if secs < 60 else f"{secs // 60}m {secs % 60:02d}s"
+        out = [f" {led} {ui.style(verb, '1', fg_ansi(color))}  {ui.style(clock, fg_ansi(p.ink_faint))}"]
+        if detail:
+            out.append(f"   {ui.style(_clip(detail, _SIDEBAR_CONTENT_WIDTH - 4), fg_ansi(p.ink_muted))}")
+        return out
+    return [f" {led} {ui.style(ui.mascot.label(), '1', fg_ansi(color))}"]
+
+
+def _sidebar_attention(ui: TuiConsoleUI, entry: Any, context_frac: float) -> list[tuple[str, str, str]]:
+    """(colour, message, command) for things that need the user, worst first."""
+    p = ui.palette
+    notes: list[tuple[str, str, str]] = []
+    if entry is not None and entry.tier != "local" and not is_key_available(entry):
+        notes.append((p.danger, f"No {entry.provider} key", f"/key set {entry.provider}"))
+    if context_frac >= 0.8:
+        notes.append((p.danger if context_frac >= 0.9 else p.warning, "Context almost full", "/clear"))
+    budget = ui._run_budget
+    if budget:
+        for used, limit, what in (
+            (budget["steps_used"], budget["step_limit"], "steps"),
+            (budget["tool_calls_used"], budget["tool_call_limit"], "tool calls"),
+            (budget["reported_usage"] + budget["estimated_usage"], budget["usage_limit"], "turn tokens"),
+        ):
+            if limit and used / limit >= 0.8:
+                notes.append((p.warning, f"{int(used / limit * 100)}% of {what} used", "/details"))
+    return notes
 
 
 def _sidebar_text(
@@ -557,6 +998,12 @@ def _sidebar_text(
     session_started: str,
     git_cache: Optional[GitStatusCache] = None,
 ) -> ANSI:
+    """A quiet sidebar: only what changes while Apsara works.
+
+    Everything else lives behind a command: /status (tokens, cost), /model,
+    /session, /details (turn limits). The status bar already carries the
+    branch, path, model and mode.
+    """
     from apsara_cli import __version__
 
     p = ui.palette
@@ -566,186 +1013,81 @@ def _sidebar_text(
     muted = fg_ansi(p.ink_muted)
     faint = fg_ansi(p.ink_faint)
     gold = fg_ansi(p.accent)
-    azure = fg_ansi(p.thinking)
-    emerald = fg_ansi(p.success)
-    coral = fg_ansi(p.danger)
-    warn = fg_ansi(p.warning)
+    width = _SIDEBAR_CONTENT_WIDTH
 
     body: list[str] = [""]
     lines = body.append
 
-    # ── Brand header matching Desktop WorkspaceSidebar ────────────────────
-    lines(
-        f" {brand_wordmark(ui)}  "
-        f"{ui.style('v' + __version__, faint)}"
-    )
-    meta_max = _SIDEBAR_CONTENT_WIDTH - 3
-    meta_plain = f"{session_label} · {session_started}"
-    if len(meta_plain) > meta_max:
-        meta_plain = meta_plain[: max(1, meta_max - 1)] + "…"
-    lines(f" {ui.style(meta_plain, faint)}")
-
-    # ── Clean compact status line (no chunky block mascot in panel) ──────
-    state_hex = _mascot_state_color(ui)
-    state_text = ui.mascot.label()
-    lines(
-        f" {pixel_led(state_hex, use_color=ui.use_color, ascii_only=plain)} "
-        f"{ui.style(state_text, '1', fg_ansi(state_hex))}"
-    )
+    lines(f" {brand_wordmark(ui)}  {ui.style('v' + __version__, faint)}")
+    lines("")
+    body.extend(_sidebar_status(ui))
     lines("")
 
-    # ── Context & Usage ──────────────────────────────────────────────────
-    total = ui._session_total_tokens
-    context_tokens = ui._context_tokens
-    context_budget = ui._context_budget
+    # ── Context ─────────────────────────────────────────────────────────
     entry = lookup_model(current_model)
-    body.extend(_sidebar_section(ui, "Context", p.thinking))
+    context_tokens = ui._context_tokens
+    context_budget = ui._context_budget or (entry.context_window if entry else 0)
+    context_frac = context_tokens / context_budget if context_budget else 0.0
+    lines(_sidebar_header(ui, "Context"))
     if context_budget:
-        pct = min(100, int(context_tokens / context_budget * 100))
-        lines(f"   {_meter(ui, pct)}")
-    lines(
-        f"   {ui.style(f'{context_tokens:,}', ink)} "
-        f"{ui.style(f'/ {context_budget:,} ctx', faint)}"
-    )
-    lines(f"   {ui.style(f'{total:,}', sec)} {ui.style('session tokens', faint)}")
-    if ui._session_estimated_tokens:
+        pct = min(100, int(context_frac * 100))
+        lines(f"   {_line_meter(ui, context_frac, width - 10)} {ui.style(f'{pct}%'.rjust(4), sec)}")
         lines(
-            f"   {ui.style(f'~{ui._session_estimated_tokens:,}', warn)} "
-            f"{ui.style('estimated input', faint)}"
+            f"   {ui.style(_compact_count(context_tokens), ink)}"
+            f"{ui.style(f' of {_compact_count(context_budget)} tokens', faint)}"
         )
-    lines(
-        f"   {ui.style(f'in {ui._session_prompt_tokens:,} · out {ui._session_completion_tokens:,}', faint)}"
-    )
-    if ui._session_cached_tokens or ui._session_cache_creation_tokens or ui._session_reasoning_tokens:
-        lines(
-            f"   {ui.style(f'cached {ui._session_cached_tokens:,} · write {ui._session_cache_creation_tokens:,}', faint)}"
-        )
-        if ui._session_reasoning_tokens:
-            lines(f"   {ui.style(f'reasoning {ui._session_reasoning_tokens:,}', faint)}")
-    lines(f"   {ui.style(ui.session_cost_label(), emerald)} {ui.style('cost', faint)}")
-    if ui.rate_limit_label():
-        lines(f"   {ui.style(ui.rate_limit_label(), faint)}")
+    else:
+        lines(f"   {ui.style(_compact_count(context_tokens), ink)}{ui.style(' tokens', faint)}")
     lines("")
 
-    # ── Active turn budget (when running) ────────────────────────────────
+    # ── Plan: the engine's phases while a turn runs ─────────────────────
     budget = ui._run_budget
-    if budget:
-        body.extend(_sidebar_section(ui, "Turn budget", p.thinking))
-        lines(
-            f"   {ui.style(str(budget['steps_used']), ink)}"
-            f"{ui.style('/' + str(budget['step_limit']) + ' steps · ', faint)}"
-            f"{ui.style(str(budget['tool_calls_used']), ink)}"
-            f"{ui.style('/' + str(budget['tool_call_limit']) + ' tools', faint)}"
-        )
-        spent = budget["reported_usage"] + budget["estimated_usage"]
-        usage_limit = budget["usage_limit"]
-        lines(f"   {ui.style(f'{spent:,}', sec)}{ui.style(f'/{usage_limit:,} tokens', faint)}")
-        if not budget["usage_complete"]:
-            lines(f"   {ui.style('Includes reserved estimates', warn)}")
-        if budget.get("phase"):
-            phase = budget["phase"]
-            p_spent = budget.get("phase_spent", {}).get(phase, 0)
-            p_limit = budget.get(
-                "phase_current_limit",
-                budget.get("phase_limits", {}).get(phase, budget["usage_limit"]),
-            )
-            if phase == "finish":
-                lines(f"   {ui.style(f'Finish · {p_spent:,} used', muted)}")
+    phase = str(budget.get("phase") or "") if budget and ui.mascot.state in activity.ACTIVE_STATES else ""
+    if phase:
+        lines(_sidebar_header(ui, "Plan"))
+        current = _PLAN_PHASES.index(phase) if phase in _PLAN_PHASES else len(_PLAN_PHASES)
+        for i, name in enumerate(_PLAN_PHASES):
+            if i < current:
+                mark, style = ("+" if plain else "✓"), fg_ansi(p.success)
+                label = ui.style(name.title(), muted)
+            elif i == current:
+                mark, style = ("*" if plain else "●"), fg_ansi(_mascot_state_color(ui))
+                label = ui.style(name.title(), "1", ink)
             else:
-                lines(f"   {ui.style(f'{phase.title()} · {p_spent:,}/{p_limit:,}', muted)}")
+                mark, style = ("o" if plain else "○"), faint
+                label = ui.style(name.title(), faint)
+            lines(f"   {ui.style(mark, style)} {label}")
         lines("")
 
-    # ── Model ────────────────────────────────────────────────────────────
-    key_ok = True
-    if entry:
-        key_ok = is_key_available(entry) or entry.tier == "local"
-        tier_hex = {"free": p.success, "paid": p.accent, "local": p.thinking}.get(entry.tier, p.ink_muted)
-        body.extend(_sidebar_section(ui, "Model", p.accent))
-        lines(f"   {ui.style(entry.display_name, '1', ink)}")
-        lines(
-            f"   {ui.style(entry.provider.capitalize(), sec)}"
-            f" {ui.style('·', faint)} {ui.style(entry.tier, fg_ansi(tier_hex))}"
-        )
-        lines(f"   {ui.style(model_price_label(entry.model_id), faint)}")
-        lines(f"   {ui.style(format_context_window(entry.context_window) + ' context', faint)}")
-        if key_ok:
-            lines(
-                f"   {pixel_led(p.success, use_color=ui.use_color, ascii_only=plain)} "
-                f"{ui.style('Key configured', muted)}"
-            )
-        else:
-            lines(
-                f"   {pixel_led(p.danger, use_color=ui.use_color, ascii_only=plain)} "
-                f"{ui.style(f'needs {entry.env_var}', coral)}"
-            )
-        lines("")
-
-    # ── Session & Workspace ──────────────────────────────────────────────
-    turns = sum(1 for m in history if m.get("role") == "user")
-    turn_word = "turns" if turns != 1 else "turn"
-    mode_word = turn_mode_word(options)
-    mode_hex = {"Dry-run": p.warning, "Read-only": p.thinking}.get(mode_word, p.accent)
-
-    body.extend(_sidebar_section(ui, "Session", p.success))
-    lines(
-        f"   {ui.style(str(turns), ink)} {ui.style(turn_word, faint)}"
-        f" {ui.style('·', faint)} {ui.style(str(len(history)), ink)} {ui.style('messages', faint)}"
-    )
-    lines(f"   {ui.style('mode ', faint)} {ui.style(mode_word, '1', fg_ansi(mode_hex))}")
-    lines(f"   {ui.style('theme', faint)} {ui.style(p.name, gold)}")
-    bash_state = ui.style("enabled", emerald) if options.allow_bash else ui.style("off", faint)
-    lines(f"   {ui.style('bash ', faint)} {bash_state}")
-    if options.auto_approve:
-        lines(f"   {ui.style('auto-approve', faint)} {ui.style('on', warn)}")
-    steps = len(ui.latest_hidden_events)
-    if steps:
-        step_word = "steps" if steps != 1 else "step"
-        lines(
-            f"   {ui.style('last ', faint)} {ui.style(str(steps), ink)}"
-            f" {ui.style(step_word + ' · /details', faint)}"
-        )
+    # ── Changes this session ────────────────────────────────────────────
+    lines(_sidebar_header(ui, "Changes"))
+    changes = list(ui.session_changes.items())
+    if changes:
+        marks = {"created": ("+", p.success), "deleted": ("-", p.danger)}
+        limit = max(3, min(10, (ui.terminal_rows() - 26) // 1))
+        for path, action in changes[-limit:]:
+            mark, color = marks.get(action, ("~", p.warning))
+            lines(f"   {ui.style(mark, '1', fg_ansi(color))} {ui.style(_shorten_path(path, width - 6), sec)}")
+        hidden = len(changes) - min(len(changes), limit)
+        more = f"+{hidden} more · " if hidden else ""
+        lines(f"   {ui.style(more + '/diff to review', faint)}")
+    else:
+        lines(f"   {ui.style('No files changed yet', faint)}")
     lines("")
 
-    body.extend(_sidebar_section(ui, "Workspace", p.accent))
-    lines(f"   {ui.style(_shorten_path(_display_workspace_path(Path(options.workspace_root)), 28), muted)}")
-    if git_cache is not None:
-        branch, dirty = git_cache.snapshot()
-        if branch:
-            dirty_plain = f"+{dirty} mod" if dirty else "clean"
-            dirty_part = (
-                f"  {ui.style(dirty_plain, gold)}"
-                if dirty
-                else f"  {ui.style(dirty_plain, emerald)}"
-            )
-            max_branch = max(6, _SIDEBAR_CONTENT_WIDTH - 9 - len(dirty_plain))
-            lines(f"   {ui.style('git:' + _shorten_path(branch, max_branch), sec)}{dirty_part}")
-    lines("")
-
-    # ── Getting-started card when no key is set ──────────────────────────
-    if not key_ok:
-        body.extend(_sidebar_section(ui, "Getting started", p.thinking))
-        for text in (
-            "Free & local models are ready.",
-            "Add a provider key for Claude,",
-            "GPT, Gemini, or Groq.",
-        ):
-            lines(f"   {ui.style(text, faint)}")
-        lines(f"   {ui.style('/key set', '1', azure)}  {ui.style('connect key', faint)}")
+    # ── Needs attention (only when something does) ──────────────────────
+    notes = _sidebar_attention(ui, entry, context_frac)
+    if notes:
+        lines(_sidebar_header(ui, "Attention"))
+        for color, message, command in notes[:3]:
+            lines(f"   {pixel_led(color, use_color=ui.use_color, ascii_only=plain)} {ui.style(_clip(message, width - 6), fg_ansi(color))}")
+            lines(f"     {ui.style(command, '1', gold)}")
         lines("")
 
-    # ── Quick Shortcuts ──────────────────────────────────────────────────
-    rule = pixel_divider(_SIDEBAR_CONTENT_WIDTH - 2, p, bg_hex=p.sidebar, use_color=ui.use_color, ascii_only=plain)
-    lines(f" {rule}")
-    for key_lbl, desc in [
-        ("^K", "command palette"),
-        ("^B", "toggle sidebar"),
-        ("S-Tab", "cycle mode"),
-        ("/theme", "dark / light"),
-        ("/models", "switch model"),
-    ]:
-        lines(
-            f"   {ui.style(key_lbl.ljust(7), '1', gold)} {ui.style(desc, faint)}"
-        )
+    # ── Where the rest lives ────────────────────────────────────────────
+    dot = ui.style(" · ", faint)
+    lines(f" {dot.join(ui.style(c, muted) for c in ('/status', '/model', '/session'))}")
+    lines(f" {ui.style('^K', '1', gold)} {ui.style('commands', faint)}  {ui.style('^B', '1', gold)} {ui.style('hide', faint)}")
     lines("")
     return ANSI("\n".join(body))
 
@@ -759,7 +1101,74 @@ def _chat_text(ui: TuiConsoleUI) -> ANSI:
     return ANSI("\n".join(body_lines))
 
 
+def _activity_state(ui: TuiConsoleUI) -> tuple[str, str, str]:
+    """(verb, detail, tool name) for the current activity."""
+    state = ui.mascot.state
+    running = None
+    group = getattr(ui, "_open_tools", None)
+    if group is not None:
+        running = next((e for e in reversed(group.entries) if e.status == "running"), None)
+    tool = running.name if running else ""
+    started = getattr(ui, "_turn_started_at", None) or time.monotonic()
+    verb = activity.verb_for(state, tool, time.monotonic() - started)
+    if running is not None:
+        detail = f"{running.name}  {running.target}".strip()
+    elif state == "speaking":
+        detail = "streaming the answer"
+    elif state == "verifying":
+        detail = "running checks"
+    else:
+        detail = ""
+    return verb, detail, tool
+
+
+def _shimmer_verb(ui: ConsoleUI, verb: str, color_hex: str, now: float) -> str:
+    """The verb in its state colour with a soft highlight sweeping across it."""
+    if not ui.mascot.animation:
+        return ui.style(verb, "1", fg_ansi(color_hex))
+    span = len(verb) + 8
+    head = (now * 14) % span - 4
+    out = []
+    for i, ch in enumerate(verb):
+        lift = max(0.0, 1 - abs(i - head) / 3.5) * 0.65
+        out.append(ui.style(ch, "1", fg_ansi(blend_hex(ui.palette.ink, color_hex, lift))))
+    return "".join(out)
+
+
+def _working_line(ui: TuiConsoleUI) -> list[str]:
+    """One line while Apsara works: the four-square loader, a verb, the clock."""
+    p = ui.palette
+    now = time.monotonic()
+    state = ui.mascot.state
+    color = _mascot_state_color(ui)
+    verb, detail, _tool = _activity_state(ui)
+    started = getattr(ui, "_turn_started_at", None) or now
+    secs = int(now - started)
+    elapsed = f"{secs}s" if secs < 60 else f"{secs // 60}m {secs % 60:02d}s"
+    animate = ui.mascot.animation
+    mark = activity.square_mark(
+        state, now, color_hex=color, surface_hex=p.canvas, use_color=ui.use_color,
+        ascii_only=ascii_required(), animate=animate,
+    )
+    dots = ("." * (1 + int(now * 2.5) % 3)) if animate else "..."
+    used = 2 + activity.mark_width() + 1 + len(verb) + 3 + 1
+    tail_plain = f"{elapsed} · ctrl+c to stop"
+    room = max(0, ui.content_width() - used - 4)
+    tail = ""
+    if detail and room > len(tail_plain) + 6:
+        tail += ui.style(_clip(detail, room - len(tail_plain) - 3), fg_ansi(p.ink_secondary)) + ui.style(" · ", fg_ansi(p.ink_faint))
+    tail += ui.style(_clip(tail_plain, max(0, room)), fg_ansi(p.ink_faint))
+    return [
+        f"  {mark} {_shimmer_verb(ui, verb, color, now)}"
+        f"{ui.style(dots.ljust(3), '1', fg_ansi(color))} {tail}"
+    ]
+
+
 def _activity_lines(ui: TuiConsoleUI) -> list[str]:
+    if ui.mascot.state == "waiting":
+        return []  # the approval card and tool group already say so
+    if ui.mascot.state in activity.ACTIVE_STATES:
+        return _working_line(ui)
     if ui.mascot.enabled:
         if ui.mascot.state not in {"thinking", "working", "verifying", "speaking", "waiting", "retrying"}:
             return []
@@ -780,100 +1189,91 @@ def _status_left(
     p = ui.palette
     plain = ascii_required()
     columns = ui.terminal_columns()
+    now = time.monotonic()
 
     if approval_open:
-        led_hex, status_word = p.warning, "Approval"
+        led_hex = p.warning
+        state_part = ui.style("Awaiting approval", "1", fg_ansi(p.warning))
+        used = 4 + len("Awaiting approval")
+    elif busy and ui.mascot.state in activity.ACTIVE_STATES:
+        led_hex = _mascot_state_color(ui)
+        verb, _detail, _tool = _activity_state(ui)
+        started = getattr(ui, "_turn_started_at", None) or now
+        secs = f" {int(now - started)}s"
+        state_part = _shimmer_verb(ui, verb, led_hex, now) + ui.style(secs, fg_ansi(p.ink_faint))
+        used = 4 + len(verb) + len(secs)
     elif busy:
-        led_hex, status_word = p.thinking, ui.mascot.label()
+        led_hex = p.thinking
+        state_part = ui.style(ui.mascot.label(), "1", fg_ansi(p.thinking))
+        used = 4 + len(ui.mascot.label())
     elif ui.mascot.state == "error":
-        led_hex, status_word = p.danger, "Error"
+        led_hex = p.danger
+        state_part = ui.style("Error", "1", fg_ansi(p.danger))
+        used = 9
     else:
-        led_hex, status_word = p.success, "Ready"
+        led_hex = p.success
+        state_part = ui.style("Ready", "1", fg_ansi(p.ink_secondary))
+        used = 9
+    parts = [f"  {pixel_led(led_hex, use_color=ui.use_color, ascii_only=plain)} {state_part}"]
 
-    used = 4 + len(status_word)
-    parts = [
-        f"  {pixel_led(led_hex, use_color=ui.use_color, ascii_only=plain)} "
-        f"{ui.style(status_word, '1', fg_ansi(p.ink_secondary))}"
-    ]
-
+    budget = columns - right_width - 4
     branch, dirty = git_cache.snapshot() if git_cache is not None else (None, 0)
     if branch and columns >= 66:
         branch_lbl = _shorten_path(branch, 18)
         dirty_plain = f" +{dirty}" if dirty else ""
-        branch_plain = f"git:{branch_lbl}{dirty_plain}"
-        if used + 5 + len(branch_plain) + right_width + 4 <= columns:
-            dirty_str = f" {ui.style(f'+{dirty}', '1', fg_ansi(p.accent))}" if dirty else ""
+        need = 3 + len("on ") + len(branch_lbl) + len(dirty_plain)
+        if used + need <= budget:
+            dirty_str = ui.style(dirty_plain, "1", fg_ansi(p.accent)) if dirty else ""
             parts.append(
-                f"{ui.style('git:', fg_ansi(p.ink_faint))}"
-                f"{ui.style(branch_lbl, fg_ansi(p.ink_secondary))}{dirty_str}"
+                ui.style("on ", fg_ansi(p.ink_faint))
+                + ui.style(branch_lbl, fg_ansi(p.ink_secondary))
+                + dirty_str
             )
-            used += 5 + len(branch_plain)
+            used += need
 
-    remaining_for_path = columns - right_width - used - 9
+    remaining_for_path = budget - used - 3
     if remaining_for_path >= 12:
         ws_display = _display_workspace_path(Path(options.workspace_root))
-        path_w = min(30, remaining_for_path)
-        parts.append(ui.style(_shorten_path(ws_display, width=path_w), fg_ansi(p.ink_faint)))
+        parts.append(ui.style(_shorten_path(ws_display, width=min(32, remaining_for_path)), fg_ansi(p.ink_faint)))
 
-    sep = ui.style("  │  ", fg_ansi(p.border))
-    return ANSI(sep.join(parts) + "  ")
+    return ANSI("   ".join(parts) + "  ")
 
 
 def _status_right(ui: TuiConsoleUI, options: Any, current_model: str) -> ANSI:
     p = ui.palette
-    total = ui._context_tokens
-    tok = f"{total / 1000:.1f}K" if total >= 1000 else str(total)
     entry = lookup_model(current_model)
     budget = ui._context_budget or (entry.context_window if entry else 0)
-    context = format_context_window(budget) if budget else "—"
     mode = turn_mode_word(options).upper()
-    mode_bg_hex = {
-        "DRY-RUN": p.warning,
-        "READ-ONLY": p.thinking,
-    }.get(mode, p.accent)
+    mode_bg_hex = {"DRY-RUN": p.warning, "READ-ONLY": p.thinking}.get(mode, p.accent)
     mode_pill = ui.style(f" {mode} ", "1", fg_ansi(p.accent_ink), bg_ansi(mode_bg_hex))
-
-    pct = ""
-    if ui._context_budget:
-        pct = f" ({min(100, int(ui._context_tokens / ui._context_budget * 100))}% ctx)"
-    cost_label = ui.session_cost_label()
     cols = ui.terminal_columns()
-    palette_chip = keycap("^K", p, use_color=ui.use_color)
+    gap = "   "
 
-    if cols < 64:
-        right = f"{mode_pill}  "
-    elif cols < 100:
-        right = (
-            f"{ui.style(cost_label, fg_ansi(p.success))}  "
-            f"{palette_chip}  {mode_pill}  "
+    parts: list[str] = []
+    if cols >= 110:
+        name = entry.display_name if entry else current_model.split("/")[-1]
+        parts.append(ui.style(_clip(name, 22), fg_ansi(p.ink_secondary)))
+    if cols >= 88 and budget:
+        frac = ui._context_tokens / budget
+        parts.append(
+            _line_meter(ui, frac, 8)
+            + ui.style(f" {min(100, int(frac * 100))}%", fg_ansi(p.ink_muted))
+            + ui.style(f" of {_compact_count(budget)}", fg_ansi(p.ink_faint))
         )
-    else:
-        right = (
-            f"{ui.style(f'ctx {tok}/{context}{pct}', fg_ansi(p.ink_faint))}  "
-            f"{ui.style('│', fg_ansi(p.border))}  "
-            f"{ui.style(cost_label, fg_ansi(p.success))}  "
-            f"{ui.style('│', fg_ansi(p.border))}  "
-            f"{palette_chip}  {mode_pill}  "
-        )
-    return ANSI(right)
+    if cols >= 64:
+        parts.append(ui.style(ui.session_cost_label(), fg_ansi(p.success)))
+    parts.append(mode_pill)
+    return ANSI(gap.join(parts) + "  ")
 
 
-def _approval_text(ui: TuiConsoleUI, approval: dict[str, Any]) -> ANSI:
-    """Content for the Desktop-aligned inline tool-permission card."""
+def _approval_content_lines(ui: TuiConsoleUI, approval: dict[str, Any]) -> list[str]:
+    """Body of the Desktop-aligned inline tool-permission card."""
     p = ui.palette
     action_label = str(approval.get("action") or "").strip()
-    subtitle = (
-        f"Allow Apsara to {action_label}?"
-        if action_label
-        else "Review before allowing."
-    )
+    question = f"Allow Apsara to {action_label}?" if action_label else "Allow this action?"
     lines: list[str] = [
-        (
-            ui.style("Permission required", "1", fg_ansi(p.accent))
-            + "  "
-            + ui.style(subtitle, fg_ansi(p.ink_muted))
-        ),
-        ui.style(str(approval.get("title", "Action requires approval")), "1", fg_ansi(p.ink)),
+        ui.style(question, "1", fg_ansi(p.ink)),
+        ui.style(str(approval.get("title", "Action requires approval")), fg_ansi(p.ink_muted)),
     ]
     content = (
         approval.get("full")
@@ -882,6 +1282,7 @@ def _approval_text(ui: TuiConsoleUI, approval: dict[str, Any]) -> ANSI:
     )
     if content:
         lines.append("")
+        rail = ui.style("▏" if not ascii_required() else "|", fg_ansi(p.border_strong))
         for raw in str(content).splitlines():
             if raw.startswith(("+++", "---")):
                 styled = ui.style(raw, fg_ansi(p.ink_faint))
@@ -893,13 +1294,16 @@ def _approval_text(ui: TuiConsoleUI, approval: dict[str, Any]) -> ANSI:
                 styled = ui.style(raw, fg_ansi(p.diff_del_fg), bg_ansi(p.diff_del_bg))
             else:
                 styled = ui.style(raw, fg_ansi(p.ink_secondary))
-            lines.append(ui.style("│ ", fg_ansi(p.border_strong)) + styled)
-    else:
-        lines.extend(["", ui.style("Review the action above before allowing it.", fg_ansi(p.ink_faint))])
-    return ANSI("\n".join(lines))
+            lines.append(f"{rail} {styled}")
+    return lines
+
+
+def _approval_text(ui: TuiConsoleUI, approval: dict[str, Any]) -> ANSI:
+    return ANSI("\n".join(_approval_content_lines(ui, approval)))
 
 
 def _approval_footer(ui: TuiConsoleUI, approval: dict[str, Any]) -> ANSI:
+    """Desktop's Allow once / Allow for this chat / Deny buttons, as key chips."""
     p = ui.palette
     allow_always = approval.get("allow_always", not approval.get("is_trust"))
     has_full_diff = approval.get("full") and approval.get("full") != approval.get("preview")
@@ -930,22 +1334,25 @@ def _approval_footer(ui: TuiConsoleUI, approval: dict[str, Any]) -> ANSI:
                 visible_length = candidate_length
         return ANSI(" · ".join(hints))
 
+    def key(label: str) -> str:
+        return ui.style(f" {label} ", fg_ansi(p.ink_secondary), bg_ansi(p.subtle_strong))
+
+    # Filled primary button, outlined secondary, quiet text button.
     hints = [
-        ui.style(" enter ", "1", fg_ansi(p.accent_ink), bg_ansi(p.accent))
-        + ui.style(" allow once", fg_ansi(p.ink)),
-        ui.style(" n/esc ", "1", fg_ansi(p.accent_ink), bg_ansi(p.danger))
-        + ui.style(" deny", fg_ansi(p.danger)),
+        ui.style(" Allow once ", "1", fg_ansi(p.accent_ink), bg_ansi(p.accent))
+        + ui.style(" ↵ ", fg_ansi(p.accent_ink), bg_ansi(p.accent)),
     ]
     if allow_always:
         hints.append(
-            ui.style(" a ", "1", fg_ansi(p.accent_ink), bg_ansi(p.thinking))
-            + ui.style(" always allow", fg_ansi(p.thinking))
+            ui.style(" Allow for this chat ", fg_ansi(p.ink), bg_ansi(p.subtle))
+            + key("a")
         )
+    hints.append(ui.style(" Deny ", fg_ansi(p.danger)) + key("esc"))
+    extras = []
     if has_full_diff:
-        label = "preview" if approval.get("show_full") else "full diff"
-        hints.append(ui.style("v", "1", fg_ansi(p.accent)) + ui.dim(f" {label}"))
-    hints.append(ui.dim("↑↓ scroll"))
-    return ANSI("  ".join(hints))
+        extras.append(ui.style("v", fg_ansi(p.ink_secondary)) + ui.dim(" preview" if approval.get("show_full") else " full diff"))
+    extras.append(ui.dim("↑↓ scroll"))
+    return ANSI("  ".join(hints) + "    " + ui.dim(" · ").join(extras))
 
 
 def _restore_history(ui: TuiConsoleUI, history: list[dict[str, Any]]) -> None:
@@ -966,6 +1373,7 @@ def _restore_history(ui: TuiConsoleUI, history: list[dict[str, Any]]) -> None:
         if role == "user":
             ui.append_user_message(content)
         elif role == "assistant" and not message.get("tool_calls"):
+            ui._header_pending = True
             ui.assistant(content)
 
 
@@ -1166,6 +1574,8 @@ async def tui_loop(args: object, config: object) -> int:
     history_dir.mkdir(parents=True, exist_ok=True)
     input_buffer = Buffer(
         completer=SlashCompleter(workspace_root=Path(options.workspace_root)),
+        # Typing "/" or "@" opens the suggestion menu straight away.
+        complete_while_typing=True,
         auto_suggest=AutoSuggestFromHistory(),
         history=FileHistory(str(history_dir / "input_history")),
         multiline=True,
@@ -1259,7 +1669,7 @@ async def tui_loop(args: object, config: object) -> int:
 
     approval_window = Window(
         content=FormattedTextControl(lambda: _approval_text(ui, approval), focusable=False),
-        height=Dimension(min=2, preferred=9, max=12),
+        height=lambda: Dimension(min=2, preferred=_approval_card_height().preferred - 4, max=_approval_card_height().max - 4),
         wrap_lines=True,
         always_hide_cursor=True,
         style="class:approval",
@@ -1271,7 +1681,10 @@ async def tui_loop(args: object, config: object) -> int:
     )
 
     def _approval_card_height() -> Dimension:
-        h = max(6, min(13, ui.terminal_rows() - 10))
+        # Fit the diff when there is room; leave the transcript at least ~12 rows.
+        cap = max(6, min(24, ui.terminal_rows() - 18))
+        need = len(_approval_content_lines(ui, approval)) + 4
+        h = max(6, min(cap, need))
         return Dimension(min=min(5, h), preferred=h, max=h)
 
     approval_card = VSplit([
@@ -2419,7 +2832,7 @@ async def tui_loop(args: object, config: object) -> int:
             ui.print_line(f"  {ui.style(f'✓ {entry.env_var} is set', fg_ansi(p.success))}")
         else:
             ui.print_line(
-                f"  {ui.style('✗', fg_ansi(p.danger))} "
+                f"  {ui.style('○', fg_ansi(p.danger))} "
                 f"{ui.style(entry.env_var, '1', fg_ansi(p.accent))} "
                 f"{ui.style('is not set', fg_ansi(p.danger))}"
             )
@@ -2784,7 +3197,8 @@ async def tui_loop(args: object, config: object) -> int:
             except asyncio.CancelledError:
                 ui.stop_spinner()
                 ui.set_mascot_state("cancelled")
-                ui.warning("Turn cancelled. Your previous conversation and file checkpoints are preserved.")
+                ui.append_turn_footer("cancelled")
+                ui.print_line(f"      {ui.dim('Your conversation and file checkpoints are preserved.')}")
                 return
             history[:] = new_history
             if usage and usage.get("total_tokens") is not None:
@@ -2799,6 +3213,28 @@ async def tui_loop(args: object, config: object) -> int:
         finally:
             state["busy"] = False
             ui._invalidate()
+
+    @kb.add(
+        "enter",
+        filter=(
+            Condition(lambda: bool(input_buffer.complete_state))
+            & ~any_modal
+            & ~kp_any
+        ),
+    )
+    def _accept_completion(event) -> None:
+        """Enter in the suggestion menu: fill in the highlighted item, else send."""
+        complete = input_buffer.complete_state
+        chosen = complete.current_completion if complete else None
+        if chosen is None and complete and len(complete.completions) == 1:
+            chosen = complete.completions[0]
+        if chosen is not None:
+            # Fill it in and let the user add arguments or press Enter again.
+            input_buffer.apply_completion(chosen)
+            input_buffer.cancel_completion()
+            return
+        input_buffer.cancel_completion()
+        _submit(event)
 
     @kb.add(
         "enter",

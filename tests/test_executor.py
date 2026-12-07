@@ -80,8 +80,9 @@ def test_expired_zen_key_surfaces_the_actual_provider(capsys):
 
     print_event(failure, ConsoleUI(use_color=False))
     output = capsys.readouterr().out
-    assert "API key expired" in output
-    assert "/key set opencode" in output
+    assert "Your API key has expired" in output
+    assert "/key set opencode" in output and "/models" in output
+    assert "✗" not in output
     assert "/key set openai" not in output
 
 

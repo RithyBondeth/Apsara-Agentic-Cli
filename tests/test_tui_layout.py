@@ -310,11 +310,12 @@ def test_mascot_tracks_live_turn_approval_resize_failure_and_interrupt(monkeypat
                 await visible("OpenCode Zen")
                 assert not any("Mascot ·" in row for row in rows())
                 pipe.send_text("demo\r")
-                await visible("Apsara is thinking")
-                activity_row = next(row for row in rows() if "Apsara is thinking" in row)
-                assert activity_row.lstrip().startswith(("▪", "▫", "*"))
-                assert not any(char in activity_row for char in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
-                assert activity_row.index("Apsara is thinking") == 6
+                await visible("ctrl+c to stop")
+                # One line in the chat: the four-square loader and the verb.
+                assert len(tui._activity_lines(captured["ui"])) == 1
+                activity_row = next(row for row in rows() if "ctrl+c to stop" in row)
+                chat_part = activity_row.partition("│")[0]
+                assert chat_part.lstrip().startswith("▀▀ Thinking")
                 app = captured["app"]
                 size["columns"] = 80
                 app.invalidate()
@@ -322,19 +323,21 @@ def test_mascot_tracks_live_turn_approval_resize_failure_and_interrupt(monkeypat
                     if not any("CONTEXT" in row for row in rows()):
                         break
                     await asyncio.sleep(.01)
-                await visible("Apsara is thinking")
+                await visible("ctrl+c to stop")
                 assert not any("CONTEXT" in row for row in rows())
+                # Sidebar hidden: still the same single line.
+                assert len(tui._activity_lines(captured["ui"])) == 1
                 size["columns"] = 144
                 app.invalidate()
                 await visible("CONTEXT")
                 gates[0].set()
-                await visible('reading "demo.py"')
+                await visible("read_file  demo.py")
                 gates[1].set()
                 await visible("Awaiting approval")
                 pipe.send_text("y")
-                await visible("Checking changes")
+                await visible("Verifying")
                 gates[2].set()
-                await visible("Responding")
+                await visible("Writing")
                 assert captured["ui"].mascot.state == "speaking"
                 assert len(tui._activity_lines(captured["ui"])) == 1
                 gates[3].set()
@@ -358,14 +361,14 @@ def test_mascot_tracks_live_turn_approval_resize_failure_and_interrupt(monkeypat
                 await visible("Turn failed: demo failure")
                 assert captured["ui"].mascot.state == "error"
                 pipe.send_text("interrupt\r")
-                await visible("Apsara is thinking")
+                await visible("ctrl+c to stop")
                 for _ in range(200):
                     if captured.get("interrupt_started"):
                         break
                     await asyncio.sleep(.01)
                 assert captured.get("interrupt_started")
                 pipe.send_text("\x03")
-                await visible("Turn cancelled.")
+                await visible("Stopped")
                 assert captured["ui"].mascot.state == "cancelled"
                 assert not tui._activity_lines(captured["ui"])
             finally:
@@ -377,5 +380,56 @@ def test_mascot_tracks_live_turn_approval_resize_failure_and_interrupt(monkeypat
                 await asyncio.sleep(.1)
                 pipe.send_text("\x04")
                 assert await asyncio.wait_for(task, 3) == 0
+
+    asyncio.run(exercise())
+
+
+def test_typing_slash_on_the_welcome_screen_opens_command_suggestions(monkeypatch, tmp_path):
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setattr(tui.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("apsara_cli.cli.chat._load_stored_keys", lambda: None)
+    captured = {}
+
+    def make_app(**kwargs):
+        captured["app"] = Application(**kwargs)
+        return captured["app"]
+
+    monkeypatch.setattr(tui, "Application", make_app)
+    args = build_parser().parse_args(["chat", "--workspace", str(tmp_path), "--stateless", "--color"])
+    config = load_cli_config(str(tmp_path / "config.toml"), str(tmp_path))
+
+    def viewport():
+        screen = captured["app"].renderer._last_screen
+        if screen is None:
+            return []
+        return ["".join(cell.char for _, cell in sorted(row.items()))
+                for _, row in sorted(screen.data_buffer.items())]
+
+    async def until(predicate):
+        for _ in range(300):
+            if "app" in captured and predicate(viewport()):
+                return
+            await asyncio.sleep(.01)
+        raise AssertionError(viewport())
+
+    async def exercise():
+        output = _BackgroundOutput(130, 40)
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
+            task = asyncio.create_task(tui.tui_loop(args, config))
+            try:
+                await until(lambda rows: any("Describe a coding task" in row for row in rows))
+                pipe.send_text("/")
+                await until(lambda rows: any("/help" in row and "slash commands" in row for row in rows))
+                pipe.send_text("the")
+                await until(lambda rows: any("/theme" in row and "Switch" in row for row in rows))
+                pipe.send_text("\x1b[B")  # highlight the first match
+                await asyncio.sleep(.1)
+                pipe.send_text("\r")  # Enter fills it in rather than sending "/the"
+                await until(lambda rows: not any("Switch" in row for row in rows))
+                buffer = captured["app"].current_buffer
+                assert buffer.text == "/theme"
+            finally:
+                pipe.send_text("\x15\x04")
+                assert await asyncio.wait_for(task, 2) == 0
 
     asyncio.run(exercise())

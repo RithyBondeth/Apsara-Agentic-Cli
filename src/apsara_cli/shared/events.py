@@ -34,6 +34,31 @@ def _error_suggestion(message: str) -> Optional[str]:
     return "Run `apsara doctor --live` for full diagnostics."
 
 
+def _error_actions(message: str) -> list[tuple[str, str]]:
+    """What the user can do about an error, as (command, what it does) rows.
+
+    Mirrors :func:`_error_suggestion`; an empty command is plain advice.
+    """
+    m = message.lower()
+    provider = _error_provider(message)
+    key_target = provider or "<provider>"
+    if ("invalid api key" in m or "invalid_api_key" in m or "incorrect api key" in m
+            or "unauthorized" in m or "401" in m or "authentication" in m or "auth_error" in m):
+        return [(f"/key set {key_target}", "Update your API key"), ("/models", "Switch to another model")]
+    if "rate limit" in m or "429" in m or "too many requests" in m or "ratelimit" in m:
+        return [("", "Wait a moment, then send your message again."), ("/models", "Switch to another model")]
+    if ("context" in m or "token" in m) and ("length" in m or "too long" in m or "maximum" in m or "exceed" in m):
+        return [("/clear", "Start fresh with an empty history"), ("/status", "See how much context is used")]
+    if "not found" in m or "404" in m or ("model" in m and ("exist" in m or "unknown" in m)):
+        return [("/model", "Check the model name"), ("apsara doctor --live", "Run full diagnostics")]
+    if "permission" in m or "403" in m or "forbidden" in m:
+        return [("", "Your API key may not have access to this model."), ("apsara doctor --live", "Check what it can reach")]
+    if ("timed out" in m or "timeout" in m or "network" in m or "resolve" in m
+            or "connection refused" in m or "econn" in m or "unreachable" in m):
+        return [("", "Check your internet connection, then send your message again.")]
+    return [("apsara doctor --live", "Run full diagnostics")]
+
+
 def _error_provider(message: str) -> str:
     """Best-effort provider name from e.g. 'GroqException' in the message."""
     import re
@@ -192,9 +217,14 @@ def print_event(event: dict[str, Any], ui: "ConsoleUI") -> None:
     if event_type == "run_state":
         state = str(event.get("state", ""))
         ui.last_run_state = state
+        # The full-screen TUI reports verification in its turn footer instead.
+        footer_reports = getattr(ui, "turn_footer_reports_verification", False)
         if state == "completed_verified":
-            ui.success("Verified completion — " + str(event.get("reason") or "current checks passed."))
-        elif state == "completed_unverified":
+            reason = str(event.get("reason") or "current checks passed.")
+            ui.verification_reason = reason
+            if not footer_reports:
+                ui.success("Verified completion — " + reason)
+        elif state == "completed_unverified" and not footer_reports:
             ui.warning("Unverified completion — changes require independent checks.")
         if state == "verifying":
             ui.update_spinner_action("Apsara is verifying")
@@ -218,6 +248,9 @@ def print_event(event: dict[str, Any], ui: "ConsoleUI") -> None:
         return
 
     if event_type == "warning":
+        if event.get("kind") == "unverified" and getattr(ui, "turn_footer_reports_verification", False):
+            ui.verification_reason = "No usable verifier was available · inspect /diff and /report"
+            return
         ui.warning(str(event.get("message", "")).strip() or "Warning")
         return
 
@@ -315,14 +348,19 @@ def print_event(event: dict[str, Any], ui: "ConsoleUI") -> None:
             provider = entry.provider if entry else model.partition("/")[0] or _error_provider(error_msg)
             if provider_env_var(provider):
                 tip = f"Run /key set {provider} to replace your key, or /models to switch models."
+                actions = [(f"/key set {provider}", "Paste a new key"), ("/models", "Switch to another model")]
             else:
                 tip = "Check your provider credentials, or run /models to switch models."
+                actions = [("", "Check your provider credentials."), ("/models", "Switch to another model")]
             expired = "expired" in error_msg.lower()
-            title = "API key expired" if expired else "Authentication failed"
-            detail = "Create a new API key with your provider." if expired else "Your API key may be missing or invalid."
-            ui.error_panel(title, detail, tip)
+            title = "Your API key has expired" if expired else "Couldn't sign in to the provider"
+            detail = (
+                "Create a new key with your provider, then add it here."
+                if expired else "The API key is missing or no longer valid."
+            )
+            ui.error_panel(title, detail, tip, actions)
         else:
             title, detail = _summarize_error(error_msg)
-            ui.error_panel(title, detail, _error_suggestion(error_msg) or "")
+            ui.error_panel(title, detail, _error_suggestion(error_msg) or "", _error_actions(error_msg))
         ui.set_turn_outcome("error")
         return

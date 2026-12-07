@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 from getpass import getpass
 from io import StringIO
@@ -170,7 +171,7 @@ def _switch_model(raw_name: str, current_model: str, options: "ResolvedOptions",
         else:
             # ── Prompt for missing API key ─────────────────────────────
             ui.print_line(
-                f"  {ui.style('✗', fg_ansi(p.danger))} "
+                f"  {ui.style('○', fg_ansi(p.danger))} "
                 f"{ui.style(entry.env_var, '1', fg_ansi(p.accent))} "
                 f"{ui.style('is not set', fg_ansi(p.danger))}"
             )
@@ -441,7 +442,7 @@ def build_model_rows(
             if has_key or entry.tier == "local":
                 key_text = ui.style("✓ ready", fg_ansi(p.success))
             else:
-                key_text = ui.style(f"✗ needs {entry.env_var}", fg_ansi(p.danger))
+                key_text = ui.style(f"○ needs {entry.env_var}", fg_ansi(p.danger))
 
             aliases_hint = ""
             if entry.aliases:
@@ -965,10 +966,15 @@ def handle_chat_command(
         if entry:
             ctx   = format_context_window(entry.context_window)
             has_k = is_key_available(entry)
-            key_s = ui.style("✓ key set", fg_ansi(p.success)) if (has_k or entry.tier == "local") else ui.style(f"✗ needs {entry.env_var}", fg_ansi(p.danger))
+            key_s = ui.style("✓ key set", fg_ansi(p.success)) if (has_k or entry.tier == "local") else ui.style(f"○ needs {entry.env_var}", fg_ansi(p.danger))
             ui.info(
                 f"Current model: {ui.style(entry.display_name, '1', fg_ansi(p.ink))}  "
                 f"{ui.dim(entry.model_id)}  {ui.dim(ctx + ' ctx')}  {key_s}"
+            )
+            from apsara_cli.engine.models import model_price_label
+
+            ui.print_line(
+                f"    {ui.dim(entry.provider.capitalize() + ' · ' + entry.tier + ' · ' + model_price_label(entry.model_id))}"
             )
         else:
             ui.info(f"Current model: {current_model}")
@@ -1148,6 +1154,13 @@ def handle_chat_command(
             ui.print_line(f"  {ui.dim('  active   ')} {' '.join(flags)}")
 
         ui.print_line(f"  {ui.dim('  model    ')} {ui.style(current_model, fg_ansi(p.thinking))}")
+        ui.print_line(f"  {ui.dim('  mode     ')} {ui.style(turn_mode_word(options), fg_ansi(p.accent))}")
+        ui.print_line(
+            f"  {ui.dim('  tools    ')} "
+            f"{ui.style('bash on' if options.allow_bash else 'bash off', fg_ansi(p.ink_secondary))}"
+            f"{ui.dim(' · ')}"
+            f"{ui.style('auto-approve' if options.auto_approve else 'asks before changes', fg_ansi(p.warning if options.auto_approve else p.ink_secondary))}"
+        )
         ui.print_line(f"  {ui.dim('  theme    ')} {ui.style(f'{p.name} ({p.mode})', fg_ansi(p.accent))}")
         ui.print_line(f"  {ui.dim('  session  ')} {ui.style(session_label, fg_ansi(p.ink))}")
         ui.print_line(f"  {ui.dim('  turns    ')} {ui.style(str(turns), fg_ansi(p.ink))}")
@@ -1404,11 +1417,7 @@ async def execute_instruction(
                 None,
             )
             if manifest and manifest.get("changes"):
-                ui.info(f"Turn checkpoint {turn_checkpoint_id} · rollback with /undo-turn {turn_checkpoint_id}")
-                ui.print_block("\n".join(
-                    f"{change.get('action', 'changed'):>8}  {change.get('path', '')}"
-                    for change in manifest["changes"]
-                ))
+                ui.report_turn_changes(turn_checkpoint_id, list(manifest["changes"]))
         except (OSError, ValueError):
             pass
 

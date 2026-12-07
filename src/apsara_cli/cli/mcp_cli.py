@@ -77,7 +77,7 @@ async def mcp_status(args: Any, config: Any) -> int:
 
         problem = server.validate()
         if problem:
-            ui.print_line(f"      {ui.style('✗ ' + problem, '38;2;220;120;100')}")
+            ui.print_line(f"      {ui.style('○ ' + problem, '38;2;220;120;100')}")
 
     ui.print_line()
 

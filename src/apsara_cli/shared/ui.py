@@ -230,11 +230,17 @@ _BRIGHT = fg_ansi(KHMER_DUSK.ink)
 
 
 def _fmt_elapsed(seconds: float) -> str:
-    if seconds < 1:
-        return f"{int(seconds * 1000)}ms"
     if seconds < 60:
         return f"{seconds:.1f}s"
     return f"{int(seconds // 60)}m{int(seconds % 60):02d}s"
+
+
+def error_rows(tip: str = "", actions: Optional[list[tuple[str, str]]] = None) -> list[tuple[str, str]]:
+    """Next-step rows for an error card; ``tip`` is used when there are no actions."""
+    rows = [(cmd.strip(), text.strip()) for cmd, text in (actions or []) if cmd.strip() or text.strip()]
+    if not rows and tip:
+        rows = [("", tip)]
+    return rows
 
 
 # ── Action description helpers ────────────────────────────────────────────────
@@ -581,8 +587,6 @@ class ConsoleUI:
         timestamp: Optional[str] = None,
     ) -> list[str]:
         """Format a Markdown response in a Desktop-aligned editorial card."""
-        from rich.console import Console
-        from rich.markdown import Markdown
         from rich.text import Text
 
         p = self.palette
@@ -592,21 +596,7 @@ class ConsoleUI:
         body_width = max(1, card_width - 1)
         horizontal_padding = min(3, max(0, (body_width - 1) // 2))
         render_width = max(1, body_width - (horizontal_padding * 2))
-        rendered = StringIO()
-        console = Console(
-            file=rendered,
-            force_terminal=self.use_color,
-            color_system="truecolor" if self.use_color else None,
-            theme=rich_theme_for_mode(p.mode),
-            width=render_width,
-            # Rich 15 ignores an explicit width on a dumb terminal unless a
-            # height is also supplied. Pin both so cards never spill into the
-            # sidebar in captured terminals or CI.
-            height=25,
-            legacy_windows=False,
-        )
-        body = text.strip() or "_No response content._"
-        console.print(Markdown(body, code_theme=pygments_style_for_mode(p.mode)))
+        markdown_lines = self.markdown_lines(text, render_width)
 
         rail = self.style("▌", fg_ansi(p.accent), bg_ansi(p.accent))
         foreground = fg_ansi(p.ink)
@@ -628,7 +618,7 @@ class ConsoleUI:
             )
 
         lines = [card_line(" " * render_width)]
-        for line in rendered.getvalue().rstrip("\n").splitlines() or [""]:
+        for line in markdown_lines:
             lines.append(card_line(line))
         lines.append(card_line(" " * render_width))
         footer = f"apsara  {timestamp}"[:render_width].ljust(render_width)
@@ -638,6 +628,29 @@ class ConsoleUI:
             )
         lines.extend([card_line(footer), card_line(" " * render_width)])
         return lines
+
+    def markdown_lines(self, text: str, width: int) -> list[str]:
+        """Render Markdown to ANSI lines exactly ``width`` cells wide or less."""
+        from rich.console import Console
+        from rich.markdown import Markdown
+
+        p = self.palette
+        rendered = StringIO()
+        console = Console(
+            file=rendered,
+            force_terminal=self.use_color,
+            color_system="truecolor" if self.use_color else None,
+            theme=rich_theme_for_mode(p.mode),
+            width=max(1, width),
+            # Rich 15 ignores an explicit width on a dumb terminal unless a
+            # height is also supplied. Pin both so text never spills into the
+            # sidebar in captured terminals or CI.
+            height=25,
+            legacy_windows=False,
+        )
+        body = text.strip() or "_No response content._"
+        console.print(Markdown(body, code_theme=pygments_style_for_mode(p.mode)))
+        return rendered.getvalue().rstrip("\n").splitlines() or [""]
 
     def render_markdown_panel(self, text: str) -> None:
         """Render an assistant response in the shared filled panel."""
@@ -946,7 +959,7 @@ class ConsoleUI:
 
     _NOTICE_ICONS = {
         "info": "•", "status": "•", "work": "•", "tip": "•",
-        "ok": "✓", "warn": "!", "error": "✗", "blocked": "■",
+        "ok": "✓", "warn": "!", "error": "■", "blocked": "■",
         "diff": "•", "editor": "•", "get started": "•",
     }
     # Routine notices show just the icon; only attention-worthy ones keep a label.
@@ -957,11 +970,30 @@ class ConsoleUI:
         icon_color = bg_code.replace("48;", "38;", 1) if bg_code.startswith("48;") else bg_code
         icon_glyph = self._NOTICE_ICONS.get(key, "•")
         if ascii_required():
-            icon_glyph = {"✓": "+", "✗": "x", "!": "!", "■": "#"}.get(icon_glyph, "*")
+            icon_glyph = {"✓": "+", "!": "!", "■": "#"}.get(icon_glyph, "*")
         icon = self.style(icon_glyph, "1", icon_color)
         label_word = self._NOTICE_LABELS.get(key)
         label_part = f"{self.style(label_word, '1', icon_color)} " if label_word else ""
-        self.print_line(f"  {icon} {label_part}{self.style(text, body_color)}")
+        # Wrap with a hanging indent so long notices never fall back to column 0.
+        import textwrap
+
+        first_w = max(12, self.content_width() - 6 - (len(label_word) + 1 if label_word else 0))
+        rest_w = max(12, self.content_width() - 6)
+        wrapped = textwrap.wrap(text, width=first_w) or [""]
+        if len(wrapped) > 1:
+            tail = textwrap.wrap(" ".join(wrapped[1:]), width=rest_w)
+            wrapped = wrapped[:1] + tail
+        self.print_line(f"  {icon} {label_part}{self.style(wrapped[0], body_color)}")
+        for line in wrapped[1:]:
+            self.print_line(f"    {self.style(line, body_color)}")
+
+    def report_turn_changes(self, checkpoint_id: str, changes: list[dict[str, Any]]) -> None:
+        """Files a turn changed, with the checkpoint that can roll them back."""
+        self.info(f"Turn checkpoint {checkpoint_id} · rollback with /undo-turn {checkpoint_id}")
+        self.print_block("\n".join(
+            f"{change.get('action', 'changed'):>8}  {change.get('path', '')}"
+            for change in changes
+        ))
 
     def status(self, text: str) -> None:
         p = self.palette
@@ -983,32 +1015,74 @@ class ConsoleUI:
         p = self.palette
         self.print_notice("error", text, fg_ansi(p.ink), self.theme.error_bg, self.theme.error_text)
 
-    def error_panel(self, title: str, detail: str = "", tip: str = "") -> None:
-        """Rich Desktop-aligned error block with Coral left rail and Gold tip."""
-        import textwrap as _tw
-        self.stop_spinner()
-        p = self.palette
-        bar = self.style("▌", fg_ansi(p.danger), bg_ansi(p.danger))
-        wrap_w = min(self.content_width() - 4, 72)
+    def error_panel(
+        self,
+        title: str,
+        detail: str = "",
+        tip: str = "",
+        actions: Optional[list[tuple[str, str]]] = None,
+    ) -> None:
+        """A solid error card: the problem, then what to do next.
 
+        ``actions`` are ``(command, what it does)`` pairs shown as rows the user
+        can copy; an empty command means plain advice. ``tip`` is a fallback
+        sentence for callers that have no structured actions.
+        """
+        self.stop_spinner()
         self.print_line()
-        self.print_line(
-            f"  {bar} {self.style('✗ Error', '1', fg_ansi(p.danger))}  "
-            f"{self.style(title, '1', fg_ansi(p.ink))}"
-        )
-        if detail:
-            wrapped: list[str] = []
-            for raw in detail.splitlines():
-                wrapped.extend(_tw.wrap(raw, width=wrap_w) or [""])
-            for line in wrapped[:6]:
-                self.print_line(f"  {bar} {self.style(line, fg_ansi(p.ink_muted))}")
-        if tip:
-            self.print_line(f"  {bar}")
-            tip_lines = _tw.wrap(tip, width=max(1, wrap_w - 6)) or [""]
-            tip_label = self.style("Tip", "1", fg_ansi(p.accent))
-            self.print_line(f"  {bar} {tip_label}  {self.style(tip_lines[0], fg_ansi(p.ink_secondary))}")
-            for line in tip_lines[1:]:
-                self.print_line(f"  {bar}      {self.style(line, fg_ansi(p.ink_secondary))}")
+        for line in self.error_card_lines(title, detail, error_rows(tip, actions), self.content_width() - 3):
+            self.print_line(line)
+
+    def error_card_lines(self, title: str, detail: str, rows: list[tuple[str, str]], width: int) -> list[str]:
+        """The error card at ``width`` columns, drawn like the user's message bubble.
+
+        A solid coral bar and a faintly tinted panel; nothing thin or dashed,
+        so it reads as one block in every terminal.
+        """
+        import textwrap as _tw
+        from rich.text import Text
+
+        p = self.palette
+        plain = ascii_required()
+        card_w = max(20, width - 2)
+        inner_w = max(12, card_w - 1 - 6)  # bar, then three columns of padding each side
+        tint = bg_ansi(blend_hex(p.danger, p.canvas, 0.09))
+        bar = self.style("▌", fg_ansi(p.danger), bg_ansi(p.danger)) if self.use_color else " "
+
+        def row(styled: str = "") -> str:
+            pad = " " * max(0, inner_w - Text.from_ansi(styled).cell_len)
+            if not self.use_color:
+                return f"  {bar}   {Text.from_ansi(styled).plain}"
+            return f"  {bar}\033[{tint}m   \033[0m{styled}\033[{tint}m{pad}   \033[0m"
+
+        def text(value: str, *codes: str) -> str:
+            return self.style(value, *codes, tint) if self.use_color else value
+
+        lines = [row()]
+        for chunk in _tw.wrap(title, width=inner_w) or [""]:
+            lines.append(row(text(chunk, "1", fg_ansi(p.danger))))
+        detail_lines: list[str] = []
+        for raw in (detail or "").splitlines():
+            detail_lines.extend(_tw.wrap(raw, width=inner_w) or [""])
+        for chunk in detail_lines[:6]:
+            lines.append(row(text(chunk, fg_ansi(p.ink_secondary))))
+        if rows:
+            lines.append(row())
+            cmd_w = min(28, max((len(cmd) for cmd, _ in rows), default=0))
+            arrow = "->" if plain else "→"
+            for cmd, advice in rows:
+                if cmd:
+                    room = max(8, inner_w - cmd_w - len(arrow) - 3)
+                    wrapped = _tw.wrap(advice, width=room) or [""]
+                    lead = text(arrow + " ", fg_ansi(p.ink_faint)) + text(cmd.ljust(cmd_w), "1", fg_ansi(p.accent)) + text("  ")
+                    lines.append(row(lead + text(wrapped[0], fg_ansi(p.ink_muted))))
+                    for more in wrapped[1:]:
+                        lines.append(row(text(" " * (len(arrow) + 1 + cmd_w + 2) + more, fg_ansi(p.ink_muted))))
+                else:
+                    for chunk in _tw.wrap(advice, width=inner_w) or [""]:
+                        lines.append(row(text(chunk, fg_ansi(p.ink_muted))))
+        lines.append(row())
+        return lines
 
     def blocked(self, text: str) -> None:
         self.print_line()
@@ -1229,7 +1303,7 @@ class ConsoleUI:
         if success:
             icon = self.style("✓", "1", fg_ansi(p.success))
         else:
-            icon = self.style("✗", "1", fg_ansi(p.danger))
+            icon = self.style("!" if ascii_required() else "■", "1", fg_ansi(p.danger))
         name = self.style(tool_name, fg_ansi(p.thinking))
         detail = f"  {self.style('· ' + summary, fg_ansi(p.ink_muted))}" if summary else ""
         self.print_line(f"  {icon} {name}{detail}")

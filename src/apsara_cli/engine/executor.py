@@ -1001,6 +1001,7 @@ async def _run_agent_stream(
             if changed_workspace and not verification_seen:
                 yield json.dumps({
                     "type": "warning",
+                    "kind": "unverified",
                     "message": "Completed with unverified changes: no usable verifier was available. Inspect /diff and /report.",
                 })
             turn_hook = await run_interruptible(
