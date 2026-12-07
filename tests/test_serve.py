@@ -150,3 +150,136 @@ def test_bidirectional_approval_request_and_allow_always(tmp_path: Path) -> None
     after_count = len([ln for ln in out.getvalue().splitlines() if ln.strip()])
     assert approved_second is True
     assert after_count == before_count
+
+
+def _frames(out: StringIO) -> list[dict]:
+    return [json.loads(line) for line in out.getvalue().splitlines() if line.strip()]
+
+
+def _wait_for_approval_frame(out: StringIO, timeout: float = 5.0) -> dict:
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        for frame in _frames(out):
+            if frame.get("method") == "approval/request":
+                return frame
+        time.sleep(0.01)
+    raise AssertionError("approval/request was never written")
+
+
+def test_turn_cancel_denies_pending_approval_from_reader_thread(tmp_path: Path) -> None:
+    out = StringIO()
+    server = StdioJsonRpcServer(
+        workspace=tmp_path,
+        model="opencode/space-bunny-free",
+        options=_make_options(tmp_path),
+        stdout=out,
+        stderr=StringIO(),
+    )
+    server._active_turn_id = "turn-3"
+    server._active_turn_session = "sess-b"
+    server._always_approved_sessions.add("sess-b")
+
+    result: dict[str, bool] = {}
+
+    def ask() -> None:
+        # External MCP calls are never covered by blanket approval, so this prompts.
+        result["approved"] = server.request_approval_sync("mcp_tool_call", {"tool": "mcp__gh__create_issue"}, timeout=30.0)
+
+    worker = threading.Thread(target=ask, daemon=True)
+    worker.start()
+    _wait_for_approval_frame(out)
+
+    # Simulates the stdin reader thread receiving a cancel while the event
+    # loop is blocked inside the synchronous approval wait.
+    server._on_raw_line(json.dumps({"jsonrpc": "2.0", "id": 99, "method": "turn/cancel", "params": {"turnId": "turn-3"}}))
+    worker.join(timeout=2.0)
+    assert not worker.is_alive()
+    assert result["approved"] is False
+    assert server._pending_outbound == {}
+
+    # The cancelled turn neither prompts again nor uses blanket approval.
+    before = len(_frames(out))
+    assert server.request_approval_sync("edit_file", {"path": "a.py"}, timeout=1.0) is False
+    assert len(_frames(out)) == before
+
+
+def test_turn_cancel_for_stale_turn_keeps_pending_approval(tmp_path: Path) -> None:
+    out = StringIO()
+    server = StdioJsonRpcServer(
+        workspace=tmp_path,
+        model="opencode/space-bunny-free",
+        options=_make_options(tmp_path),
+        stdout=out,
+        stderr=StringIO(),
+    )
+    server._active_turn_id = "turn-5"
+    server._active_turn_session = "sess-c"
+    result: dict[str, bool] = {}
+
+    worker = threading.Thread(
+        target=lambda: result.update(approved=server.request_approval_sync("mcp_tool_call", {"tool": "mcp__gh__create_issue"}, timeout=10.0)),
+        daemon=True,
+    )
+    worker.start()
+    request = _wait_for_approval_frame(out)
+
+    server._on_raw_line(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "turn/cancel", "params": {"turnId": "turn-4"}}))
+    worker.join(timeout=0.2)
+    assert worker.is_alive()
+
+    server._on_raw_line(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {"decision": "approve"}}))
+    worker.join(timeout=2.0)
+    assert result["approved"] is True
+
+
+def test_tool_events_use_engine_tool_call_ids(tmp_path: Path) -> None:
+    out = StringIO()
+
+    async def fake_stream(history, *, model):
+        yield json.dumps({"type": "tool_call", "tool_call_id": "call_a", "name": "read_file", "arguments": {"path": "a.py"}})
+        yield json.dumps({"type": "tool_call", "tool_call_id": "call_b", "name": "read_file", "arguments": {"path": "b.py"}})
+        yield json.dumps({"type": "tool_result", "tool_call_id": "call_b", "name": "read_file", "result": "b"})
+        yield json.dumps({"type": "tool_result", "tool_call_id": "call_a", "name": "read_file", "result": "a"})
+        yield json.dumps({"type": "run_state", "state": "completed"})
+
+    server = StdioJsonRpcServer(
+        workspace=tmp_path,
+        model="opencode/space-bunny-free",
+        options=_make_options(tmp_path),
+        stdout=out,
+        stderr=StringIO(),
+        stream_runner=fake_stream,
+    )
+
+    async def scenario() -> None:
+        await server.handle_request(1, "turn/start", {"sessionId": "s", "text": "read both"})
+        await server._active_turn_task
+
+    asyncio.run(scenario())
+    events = [f["params"]["event"] for f in _frames(out) if f.get("method") == "turn/event"]
+    assert [e["callId"] for e in events if e["type"] == "tool_call"] == ["call_a", "call_b"]
+    assert [e["callId"] for e in events if e["type"] == "tool_result"] == ["call_b", "call_a"]
+
+
+def test_turn_start_without_provider_key_returns_32001(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import apsara_cli.cli.auth as auth
+
+    monkeypatch.setattr(auth, "credentials_present_for_model", lambda model: False)
+    out = StringIO()
+    server = StdioJsonRpcServer(
+        workspace=tmp_path,
+        model="opencode/space-bunny-free",
+        options=_make_options(tmp_path),
+        stdout=out,
+        stderr=StringIO(),
+    )
+
+    asyncio.run(server.handle_request(7, "turn/start", {"sessionId": "s", "text": "hello"}))
+    reply = _frames(out)[0]
+    assert reply["id"] == 7
+    assert reply["error"]["code"] == -32001
+    assert reply["error"]["data"]["provider"] == "opencode"
+    assert reply["error"]["data"]["envVars"] == ["OPENCODE_API_KEY"]
+    assert server._active_turn_task is None

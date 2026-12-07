@@ -81,6 +81,10 @@ class StdioJsonRpcServer:
         self._active_turn_session: Optional[str] = None
         self._active_turn_task: Optional[asyncio.Task[None]] = None
         self._turn_to_run_id: dict[str, str] = {}
+        # Turn ids whose cancellation arrived from Desktop. Read by the
+        # approval bridge, which may be blocking the event loop, so it is
+        # guarded by `_pending_lock` rather than relying on loop scheduling.
+        self._cancelled_turns: set[str] = set()
 
     def _log(self, message: str) -> None:
         try:
@@ -120,15 +124,18 @@ class StdioJsonRpcServer:
         turn_id = self._active_turn_id or "turn-0"
         allow_always = action_allows_blanket_approval(action)
 
-        if allow_always and session_id in self._always_approved_sessions:
-            return True
-
         title, preview, *_ = describe_action(action, data)
         detail = preview or ""
         if not detail and data:
             detail = json.dumps(data, ensure_ascii=False, indent=2)
 
         with self._pending_lock:
+            # A cancelled turn must not prompt again or keep applying
+            # blanket approvals while its task unwinds.
+            if turn_id in self._cancelled_turns:
+                return False
+            if allow_always and session_id in self._always_approved_sessions:
+                return True
             rpc_id = self._next_rpc_id
             self._next_rpc_id += 1
             future: ThreadFuture[Any] = ThreadFuture()
@@ -155,6 +162,10 @@ class StdioJsonRpcServer:
                 self._pending_outbound.pop(rpc_id, None)
             return False
 
+        with self._pending_lock:
+            if turn_id in self._cancelled_turns:
+                return False
+
         decision = ""
         if isinstance(response, dict):
             decision = str(response.get("decision", "")).strip()
@@ -162,6 +173,22 @@ class StdioJsonRpcServer:
             self._always_approved_sessions.add(session_id)
             return True
         return decision == "approve"
+
+    def _require_provider_key(self) -> None:
+        """Fail `turn/start` up front (-32001) when the model's key is missing."""
+        from apsara_cli.cli.auth import credentials_present_for_model
+        from apsara_cli.cli.options import detect_model_credentials
+
+        if credentials_present_for_model(self.model):
+            return
+        provider, env_vars, _note = detect_model_credentials(self.model)
+        env_vars = list(env_vars or [])
+        raise RpcError(
+            -32001,
+            f"No API key found for {self.model}. Set {' or '.join(env_vars) or 'the provider key'} "
+            "or run `apsara login`.",
+            {"provider": provider, "model": self.model, "envVars": env_vars},
+        )
 
     def _emit_turn_event(self, turn_id: str, event: dict[str, Any]) -> None:
         self.send_notification("turn/event", {"turnId": turn_id, "event": event})
@@ -217,6 +244,8 @@ class StdioJsonRpcServer:
             text = str(params.get("text") or "").strip()
             if not text:
                 raise RpcError(-32602, "Missing required parameter 'text'.")
+            if self._stream_runner is None:
+                self._require_provider_key()
 
             self._turn_counter += 1
             turn_id = f"turn-{self._turn_counter}"
@@ -232,6 +261,7 @@ class StdioJsonRpcServer:
             if not turn_id or turn_id != self._active_turn_id or self._active_turn_task is None:
                 return {"cancelled": False}
             if not self._active_turn_task.done():
+                self._abort_pending_approvals(turn_id)
                 self._active_turn_task.cancel()
                 return {"cancelled": True}
             return {"cancelled": False}
@@ -332,7 +362,11 @@ class StdioJsonRpcServer:
                         args = raw.get("arguments")
                         args_dict = args if isinstance(args, dict) else {}
                         tool_call_seq += 1
-                        call_id = str(raw.get("call_id") or f"{turn_id}-c{tool_call_seq}")
+                        call_id = str(
+                            raw.get("tool_call_id")
+                            or raw.get("call_id")
+                            or f"{turn_id}-c{tool_call_seq}"
+                        )
                         pending_call_ids.setdefault(tool_name, []).append(call_id)
                         summary = _tool_spinner_label(tool_name, args_dict) or tool_name
                         self._emit_turn_event(
@@ -349,11 +383,14 @@ class StdioJsonRpcServer:
                         tool_name = str(raw.get("name") or "tool")
                         result_text = str(raw.get("result") or "")
                         ok, summary = _tool_result_summary(tool_name, result_text)
-                        ids = pending_call_ids.get(tool_name)
-                        call_id = str(
-                            raw.get("call_id")
-                            or (ids.pop(0) if ids else f"{turn_id}-c{tool_call_seq}")
-                        )
+                        ids = pending_call_ids.get(tool_name) or []
+                        explicit_id = raw.get("tool_call_id") or raw.get("call_id")
+                        if explicit_id:
+                            call_id = str(explicit_id)
+                            if call_id in ids:
+                                ids.remove(call_id)
+                        else:
+                            call_id = ids.pop(0) if ids else f"{turn_id}-c{tool_call_seq}"
                         self._emit_turn_event(
                             turn_id,
                             {
@@ -404,9 +441,11 @@ class StdioJsonRpcServer:
             )
         finally:
             self._emit_turn_event(turn_id, {"type": "done", "outcome": outcome})
-            if self._active_turn_id == turn_id:
-                self._active_turn_id = None
-                self._active_turn_session = None
+            with self._pending_lock:
+                self._cancelled_turns.discard(turn_id)
+                if self._active_turn_id == turn_id:
+                    self._active_turn_id = None
+                    self._active_turn_session = None
 
     def _on_raw_line(self, raw_line: str) -> None:
         line = raw_line.strip()
@@ -440,6 +479,14 @@ class StdioJsonRpcServer:
         params = msg.get("params")
         params_dict = params if isinstance(params, dict) else {}
 
+        if method in {"turn/cancel", "shutdown"}:
+            # Built-in tools run on the event loop thread, so a pending
+            # approval blocks the loop. Deny it here, on the reader thread,
+            # so the cancel request scheduled below can actually run.
+            self._abort_pending_approvals(
+                str(params_dict.get("turnId") or "") if method == "turn/cancel" else None
+            )
+
         loop = self._loop
         if loop is not None and not loop.is_closed():
             def _schedule() -> None:
@@ -448,6 +495,24 @@ class StdioJsonRpcServer:
                 task.add_done_callback(self._inflight.discard)
 
             loop.call_soon_threadsafe(_schedule)
+
+    def _abort_pending_approvals(self, turn_id: Optional[str]) -> None:
+        """Deny outstanding approvals for the active turn (or any turn when None).
+
+        Only one turn runs at a time, so every pending outbound request belongs
+        to it. A cancel for a stale or unknown turn id is ignored.
+        """
+        with self._pending_lock:
+            active = self._active_turn_id
+            if turn_id is not None and (not turn_id or turn_id != active):
+                return
+            if active:
+                self._cancelled_turns.add(active)
+            pending = list(self._pending_outbound.values())
+            self._pending_outbound.clear()
+        for future in pending:
+            if not future.done():
+                future.set_result({"decision": "deny"})
 
     def _reader_loop(self) -> None:
         try:
