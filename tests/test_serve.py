@@ -50,7 +50,7 @@ def test_initialize_models_and_unknown_method(tmp_path: Path) -> None:
     async def scenario() -> None:
         await server.handle_request(1, "initialize", {"protocolVersion": 0})
         await server.handle_request(2, "models/list", {})
-        await server.handle_request(3, "models/select", {"id": "groq/llama-3.3-70b-versatile"})
+        await server.handle_request(3, "models/select", {"id": "groq/openai/gpt-oss-120b"})
         await server.handle_request(4, "does/not/exist", {})
 
     asyncio.run(scenario())
@@ -68,7 +68,7 @@ def test_initialize_models_and_unknown_method(tmp_path: Path) -> None:
     assert {"id", "label", "provider", "free"} <= set(models[0].keys())
 
     assert frames[2]["id"] == 3
-    assert frames[2]["result"]["model"] == "groq/llama-3.3-70b-versatile"
+    assert frames[2]["result"]["model"] == "groq/openai/gpt-oss-120b"
 
     assert frames[3]["id"] == 4
     assert frames[3]["error"]["code"] == -32601
@@ -283,3 +283,140 @@ def test_turn_start_without_provider_key_returns_32001(tmp_path: Path, monkeypat
     assert reply["error"]["data"]["provider"] == "opencode"
     assert reply["error"]["data"]["envVars"] == ["OPENCODE_API_KEY"]
     assert server._active_turn_task is None
+
+
+def _server(workspace: Path, out: StringIO, runner=None) -> StdioJsonRpcServer:
+    return StdioJsonRpcServer(
+        workspace=workspace,
+        model="opencode/space-bunny-free",
+        options=_make_options(workspace),
+        stdout=out,
+        stderr=StringIO(),
+        stream_runner=runner,
+    )
+
+
+def test_file_approval_shows_the_complete_diff(tmp_path: Path) -> None:
+    from apsara_cli.engine.tools import agent_runtime_context, write_to_file
+
+    target = tmp_path / "a.py"
+    target.write_text("".join(f"line{i} = {i}\n" for i in range(300)), encoding="utf-8")
+    out = StringIO()
+    server = _server(tmp_path, out)
+    server._active_turn_id = "turn-1"
+
+    with agent_runtime_context(
+        workspace_root=tmp_path,
+        confirmation_callback=lambda action, data: server.request_approval_sync(action, data, timeout=0.05),
+    ):
+        write_to_file("a.py", target.read_text(encoding="utf-8").replace("line299 = 299", "changed_tail = 1"))
+
+    detail = _frames(out)[0]["params"]["detail"]
+    assert "-line299 = 299" in detail
+    assert "+changed_tail = 1" in detail
+
+
+def test_shortened_approval_previews_say_so() -> None:
+    from apsara_cli.cli import serve
+
+    _, short = serve.approval_detail("delete_file", {"path": "a", "content_preview": "x" * 10})
+    _, cut = serve.approval_detail("delete_file", {"path": "a", "content_preview": "x" * 800})
+    assert short == "x" * 10
+    assert "preview shortened" in cut
+
+    huge = "+" * (serve.MAX_APPROVAL_DETAIL_CHARS + 7)
+    _, detail = serve.approval_detail("edit_file", {"path": "a", "diff_editor": huge})
+    assert detail.startswith("[WARNING: 7 characters")
+
+
+@pytest.mark.parametrize("ending", ["cancel", "error"])
+def test_interrupted_turn_stays_in_the_conversation(tmp_path: Path, ending: str) -> None:
+    seen: list[list[dict]] = []
+
+    async def fake_stream(history, *, model):
+        seen.append([dict(message) for message in history])
+        if len(seen) == 1:
+            yield {"type": "assistant_dispatch", "content": "", "tool_calls": [{"id": "c1"}]}
+            yield {"type": "tool_result", "name": "edit_file", "tool_call_id": "c1", "result": "edited"}
+            yield {"type": "assistant_dispatch", "content": "", "tool_calls": [{"id": "c2"}]}
+            if ending == "error":
+                raise RuntimeError("provider failed")
+            await asyncio.sleep(30)
+        yield {"type": "final_answer", "content": "done"}
+
+    server = _server(tmp_path, StringIO(), fake_stream)
+
+    async def scenario() -> None:
+        started = await server._dispatch_method("turn/start", {"sessionId": "s", "text": "first"})
+        task = server._active_turn_task
+        if ending == "cancel":
+            await asyncio.sleep(0.05)
+            await server._dispatch_method("turn/cancel", {"turnId": started["turnId"]})
+        await asyncio.gather(task, return_exceptions=True)
+        await server._dispatch_method("turn/start", {"sessionId": "s", "text": "continue"})
+        await server._active_turn_task
+
+    asyncio.run(scenario())
+    second = seen[1]
+    assert second[0] == {"role": "user", "content": "first"}
+    assert any(message.get("content") == "edited" for message in second)
+    assert second[-1] == {"role": "user", "content": "continue"}
+    # No dangling tool call survives; providers reject those.
+    calls = [call["id"] for message in second for call in message.get("tool_calls", [])]
+    assert calls == ["c1"]
+
+
+def test_turn_start_history_replaces_the_session(tmp_path: Path) -> None:
+    seen: list[list[dict]] = []
+
+    async def fake_stream(history, *, model):
+        seen.append([dict(message) for message in history])
+        yield {"type": "final_answer", "content": "ok"}
+
+    out = StringIO()
+    server = _server(tmp_path, out, fake_stream)
+    restored = [{"role": "user", "content": "old"}, {"role": "assistant", "content": "answer"}]
+
+    async def scenario() -> None:
+        for params in ({"text": "a"}, {"text": "b", "history": restored}, {"text": "c", "history": []}):
+            await server._dispatch_method("turn/start", {"sessionId": "s", **params})
+            await server._active_turn_task
+        await server.handle_request(9, "turn/start", {"text": "d", "history": [{"role": "system", "content": "x"}]})
+
+    asyncio.run(scenario())
+    assert [m["content"] for m in seen[1]] == ["old", "answer", "b"]
+    assert [m["content"] for m in seen[2]] == ["c"]
+    assert _frames(out)[-1]["error"]["code"] == -32602
+
+
+def test_checkpoints_list_and_undo_restore_real_files(tmp_path: Path) -> None:
+    from apsara_cli.engine import turn_checkpoints as checkpoints
+
+    target = tmp_path / "a.txt"
+    target.write_text("before", encoding="utf-8")
+    checkpoints.begin_turn_checkpoint(tmp_path, "run1", "Change a.txt")
+    token = checkpoints.activate_turn_checkpoint("run1")
+    checkpoints.capture_turn_paths(tmp_path, [target])
+    target.write_text("after", encoding="utf-8")
+    checkpoints.deactivate_turn_checkpoint(token)
+
+    server = _server(tmp_path, StringIO())
+
+    async def scenario() -> None:
+        assert await server._dispatch_method("checkpoints/list", {}) == {"checkpoints": []}
+        checkpoints.finish_turn_checkpoint(tmp_path, "run1", "completed")
+        [listed] = (await server._dispatch_method("checkpoints/list", {}))["checkpoints"]
+        assert (listed["turnId"], listed["files"], listed["reverted"]) == ("run1", ["a.txt"], False)
+
+        result = await server._dispatch_method("turn/undo", {"turnId": "run1"})
+        assert result == {"restored": ["a.txt"], "removed": [], "conflicts": []}
+        assert target.read_text(encoding="utf-8") == "before"
+
+        [listed] = (await server._dispatch_method("checkpoints/list", {}))["checkpoints"]
+        assert (listed["files"], listed["reverted"]) == (["a.txt"], True)
+
+        # A missing id must not silently undo the latest turn.
+        await server.handle_request(1, "turn/undo", {})
+
+    asyncio.run(scenario())
+    assert _frames(server._stdout)[-1]["error"]["code"] == -32602

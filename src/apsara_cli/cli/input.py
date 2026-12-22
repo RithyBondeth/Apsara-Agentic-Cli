@@ -20,7 +20,7 @@ try:
 except ImportError:
     HAS_PROMPT_TOOLKIT = False
 
-_KEY_PROVIDERS = ["openai", "anthropic", "groq", "google", "mistral", "deepseek"]
+_KEY_PROVIDERS = ["openai", "anthropic", "groq", "google", "xai", "mistral", "deepseek"]
 _ALL_PROVIDERS = _KEY_PROVIDERS + ["ollama"]
 
 _TOP_LEVEL = [

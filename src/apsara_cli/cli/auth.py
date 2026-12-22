@@ -15,6 +15,7 @@ Stored file shape:
 """
 import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -34,9 +35,16 @@ def load_credentials() -> dict:
 
 def _write_credentials(data: dict) -> None:
     CREDENTIALS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CREDENTIALS_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    # Owner read/write only — this file holds secrets.
-    CREDENTIALS_PATH.chmod(0o600)
+    # mkstemp creates the file owner-only, so the keys are never readable by
+    # others, and replacing it means a crash can't leave half a file behind.
+    handle, temporary = tempfile.mkstemp(dir=CREDENTIALS_PATH.parent, prefix=".credentials-")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, indent=2)
+        os.replace(temporary, CREDENTIALS_PATH)
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
 
 
 def save_provider_key(
@@ -148,6 +156,25 @@ def credentials_present_for_model(model: str) -> bool:
     if not env_vars:
         return True
     return any(os.environ.get(var) for var in env_vars)
+
+
+def provider_key_source(provider: str) -> Optional[str]:
+    """Where a provider's key comes from: "stored", "environment", or None.
+
+    A key from the shell or a project `.env` wins over the stored one.
+    """
+    from apsara_cli.cli.options import detect_model_credentials
+    from apsara_cli.engine.models import default_model_for_provider, provider_env_var
+
+    apply_credentials_to_env()
+    primary = provider_env_var(provider)
+    if primary is None:
+        return None
+    accepted = detect_model_credentials(default_model_for_provider(provider) or "")[1] or []
+    active = next((os.environ[var] for var in dict.fromkeys([primary, *accepted]) if os.environ.get(var)), None)
+    if active is None:
+        return None
+    return "stored" if active == get_provider_key(provider) else "environment"
 
 
 def is_authenticated() -> bool:

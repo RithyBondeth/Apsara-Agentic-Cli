@@ -25,18 +25,21 @@ class ModelCapabilities:
 
 
 def model_capabilities(model: str) -> ModelCapabilities:
-    from apsara_cli.engine.models import lookup_model, resolve_model_id, resolve_litellm_request
+    from apsara_cli.engine.models import lookup_model, ollama_context, resolve_model_id, resolve_litellm_request
     canonical = resolve_model_id(model)
     entry = lookup_model(canonical)
     if entry and entry.access_restriction:
         raise ValueError(entry.access_restriction)
     resolved, _ = resolve_litellm_request(canonical)
     import litellm
+    window = entry.context_window if entry else None
+    if entry and entry.tier == "local":
+        window = ollama_context(entry.context_window)
     metadata = litellm.model_cost.get(resolved) or litellm.model_cost.get(canonical) or {}
     result = ModelCapabilities(
         tools=entry.supports_tools if entry else metadata.get("supports_function_calling"),
         streaming=entry.supports_streaming if entry else metadata.get("supports_streaming"),
-        context_window=entry.context_window if entry else metadata.get("max_input_tokens"),
+        context_window=window or metadata.get("max_input_tokens"),
         max_output_tokens=metadata.get("max_output_tokens"),
         source="registry" if entry else "LiteLLM metadata" if metadata else "unknown",
     )

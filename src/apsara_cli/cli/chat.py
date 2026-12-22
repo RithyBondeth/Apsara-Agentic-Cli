@@ -47,7 +47,8 @@ from apsara_cli.shared.ui import ConsoleUI
 from apsara_cli.shared.ui import Theme, DEFAULT_THEME
 from apsara_cli.engine.tools import agent_runtime_context, get_agent_tools
 from apsara_cli.engine.models import (
-    MODELS,
+    MODEL_LEVEL_LABELS,
+    MODEL_LEVELS,
     format_context_window,
     is_key_available,
     lookup_model,
@@ -56,7 +57,9 @@ from apsara_cli.engine.models import (
     model_price_label,
     providers_in_order,
     resolve_model_id,
+    selectable_models,
 )
+from apsara_cli.engine.local_models import discover_ollama_models
 from apsara_cli.cli.model_picker import pick_model
 
 
@@ -382,42 +385,36 @@ def build_model_rows(
 
     Returns ``(header_parts, rows, shown_any)`` where ``rows`` is a list of
     ``(styled_line, model_id)`` tuples in display order — ``model_id`` is
-    ``None`` for a non-selectable provider group header. Shared by the
+    ``None`` for a non-selectable level header. Shared by the
     classic REPL's inline picker (chat.py) and the TUI's native in-app
     picker (tui.py) so both list exactly the same models.
     """
     p = _ui_palette(ui)
-    providers = providers_in_order()
     tier_colors = {
         "free": (fg_ansi(p.success), "free"),
         "paid": (fg_ansi(p.accent), "paid"),
         "local": (fg_ansi(p.thinking), "local"),
     }
 
+    models = selectable_models()
     header_parts = [ui.badge("models", fg_ansi(p.accent_ink), bg_ansi(p.accent))]
     if filt:
         header_parts.append(ui.style(f"filtered: {filt}", fg_ansi(p.ink_secondary)))
     else:
-        total = len(MODELS)
-        free_count = sum(1 for m in MODELS if m.tier in {"free", "local"})
-        paid_count = sum(1 for m in MODELS if m.tier == "paid")
+        total = len(models)
+        free_count = sum(1 for m in models if m.tier in {"free", "local"})
+        paid_count = sum(1 for m in models if m.tier == "paid")
         header_parts.append(
             ui.style(f"{total} models  ·  {free_count} free/local  ·  {paid_count} paid", fg_ansi(p.ink_secondary))
         )
 
     rows: list[tuple[str, Optional[str]]] = []
     shown_any = False
-    for provider in providers:
-        entries = [m for m in MODELS if m.provider == provider]
-        if filt and not any(
-            filt in m.model_id.lower() or filt in m.display_name.lower() or filt == m.provider
-            for m in entries
-        ):
-            continue
-
-        provider_rows: list[tuple[str, Optional[str]]] = []
+    for level in MODEL_LEVELS:
+        entries = [m for m in models if m.level == level]
+        level_rows: list[tuple[str, Optional[str]]] = []
         for entry in entries:
-            if filt and filt not in entry.model_id.lower() and filt not in entry.display_name.lower() and filt != provider:
+            if filt and filt not in entry.model_id.lower() and filt not in entry.display_name.lower() and filt not in {entry.provider, level}:
                 continue
             shown_any = True
 
@@ -462,11 +459,11 @@ def build_model_rows(
                 f"{health_text}  {ui.dim(model_price_label(entry.model_id))}  {ctx_text}  {key_text}  "
                 f"{ui.dim(entry.model_id)}{aliases_hint}"
             )
-            provider_rows.append((line, entry.model_id if model_availability(entry)[0] else None))
+            level_rows.append((line, entry.model_id if model_availability(entry)[0] else None))
 
-        if provider_rows:
-            rows.append((ui.style(provider.upper(), "1", fg_ansi(p.accent)), None))
-            rows.extend(provider_rows)
+        if level_rows:
+            rows.append((ui.style(MODEL_LEVEL_LABELS[level].upper(), "1", fg_ansi(p.accent)), None))
+            rows.extend(level_rows)
 
     return header_parts, rows, shown_any
 
@@ -921,6 +918,7 @@ def handle_chat_command(
         # reaches here (it drives a native in-app picker instead), so this
         # branch runs for the classic REPL and non-TTY fallbacks only.
         filt = command_text[len("/models"):].strip().lower()
+        discover_ollama_models()
         header_parts, rows, shown_any = build_model_rows(current_model, filt, ui)
 
         if not shown_any:
