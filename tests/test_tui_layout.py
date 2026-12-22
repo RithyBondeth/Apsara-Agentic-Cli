@@ -98,6 +98,8 @@ def test_welcome_paints_blank_regions_over_a_non_black_terminal(monkeypatch, tmp
         assert any("Describe a coding task" in row for row in viewport)
         pixels = [y for y, row in enumerate(viewport) if any(glyph in row for glyph in "▀▄█")]
         assert bool(pixels) == has_art
+        # Panels are solid fills: no line characters that could show gaps.
+        assert not any(char in row for row in viewport for char in "╭╮╰╯│─")
         if has_art:
             prompt_row = next(y for y, row in enumerate(viewport) if "Describe a coding task" in row)
             assert title_row < min(pixels) <= max(pixels) < prompt_row
@@ -115,7 +117,7 @@ def test_welcome_paints_blank_regions_over_a_non_black_terminal(monkeypatch, tmp
                 check_welcome_layout(has_art=columns > 80)
                 assert output.cells[0][0] == "12151e"
                 assert output.cells[rows - 3][columns - 1] == "12151e"
-                assert output.cells[rows - 1][columns - 1] == "0e1119"
+                assert output.cells[rows - 1][columns - 1] == "12151e"
                 output.columns, output.rows = ((80, 24) if columns > 80 else (133, 45))
                 captured["app"].invalidate()
                 for _ in range(100):
@@ -179,7 +181,14 @@ def test_composer_keeps_focus_across_submission_sidebar_toggle_and_resize(monkey
             app = captured["app"]
             composer_row = next(r for r in rows() if "Build · Space Bunny Free" in r)
             assert composer_row.index("Space Bunny Free") < 100
-            assert "│" in composer_row  # sidebar extends alongside the composer
+            await wait_for(lambda: any("❯ Describe a coding task" in r for r in rows()))
+            prompt_row = next(r for r in rows() if "❯ Describe a coding task" in r)
+            assert prompt_row.rstrip().endswith("│") and prompt_row.rindex("│") < 103  # clear of the sidebar
+
+            pipe.send_text("first " + "word " * 40 + "last")  # A long draft wraps and stays visible.
+            await wait_for(lambda: any("❯ first" in r for r in rows()) and any("word last" in r for r in rows()))
+            pipe.send_text("\x15")
+            await wait_for(lambda: app.current_buffer.text == "")
 
             pipe.send_text("pending draft")
             await wait_for(lambda: app.current_buffer.text == "pending draft")
@@ -189,14 +198,14 @@ def test_composer_keeps_focus_across_submission_sidebar_toggle_and_resize(monkey
             pipe.send_text("\x1b[6~")
             await wait_for(lambda: any("line 79" in r for r in rows()))
             pipe.send_text("\x02")  # Ctrl+B toggles details while preserving the draft.
-            await wait_for(lambda: not any("CONTEXT" in r for r in rows()))
+            await wait_for(lambda: not any("─ Context ─" in r for r in rows()))
             assert app.current_buffer.text == "pending draft"
 
             pipe.send_text("\x02")
-            await wait_for(lambda: any("CONTEXT" in r for r in rows()))
+            await wait_for(lambda: any("─ Context ─" in r for r in rows()))
             size["columns"] = 80
             app.invalidate()
-            await wait_for(lambda: not any("CONTEXT" in r for r in rows()))
+            await wait_for(lambda: not any("─ Context ─" in r for r in rows()))
             assert app.current_buffer.text == "pending draft"
             assert any("OpenCode Zen" in r for r in rows())
             pipe.send_text("\x04")
@@ -314,22 +323,22 @@ def test_mascot_tracks_live_turn_approval_resize_failure_and_interrupt(monkeypat
                 # One line in the chat: the four-square loader and the verb.
                 assert len(tui._activity_lines(captured["ui"])) == 1
                 activity_row = next(row for row in rows() if "ctrl+c to stop" in row)
-                chat_part = activity_row.partition("│")[0]
+                chat_part = activity_row
                 assert chat_part.lstrip().startswith("▀▀ Thinking")
                 app = captured["app"]
                 size["columns"] = 80
                 app.invalidate()
                 for _ in range(200):
-                    if not any("CONTEXT" in row for row in rows()):
+                    if not any(" Context  " in row for row in rows()):
                         break
                     await asyncio.sleep(.01)
                 await visible("ctrl+c to stop")
-                assert not any("CONTEXT" in row for row in rows())
+                assert not any(" Context  " in row for row in rows())
                 # Sidebar hidden: still the same single line.
                 assert len(tui._activity_lines(captured["ui"])) == 1
                 size["columns"] = 144
                 app.invalidate()
-                await visible("CONTEXT")
+                await visible(" Context  ")
                 gates[0].set()
                 await visible("read_file  demo.py")
                 gates[1].set()
@@ -418,6 +427,12 @@ def test_typing_slash_on_the_welcome_screen_opens_command_suggestions(monkeypatc
             task = asyncio.create_task(tui.tui_loop(args, config))
             try:
                 await until(lambda rows: any("Describe a coding task" in row for row in rows))
+                assert any("3  Write tests" in row for row in viewport())
+                pipe.send_text("3\r")  # a starter number fills in its prompt, unsent
+                await until(lambda rows: any("Suggest and add unit tests" in row for row in rows))
+                assert any("3  Write tests" in row for row in viewport())
+                pipe.send_text("\x15")
+                await until(lambda rows: any("Describe a coding task" in row for row in rows))
                 pipe.send_text("/")
                 await until(lambda rows: any("/help" in row and "slash commands" in row for row in rows))
                 pipe.send_text("the")
@@ -431,5 +446,184 @@ def test_typing_slash_on_the_welcome_screen_opens_command_suggestions(monkeypatc
             finally:
                 pipe.send_text("\x15\x04")
                 assert await asyncio.wait_for(task, 2) == 0
+
+    asyncio.run(exercise())
+
+
+def test_model_picker_pins_search_and_lists_usable_models_first(monkeypatch, tmp_path):
+    from apsara_cli.engine.models import MODELS
+
+    monkeypatch.setenv("TERM", "xterm-256color")
+    for entry in MODELS:
+        if entry.env_var:
+            monkeypatch.delenv(entry.env_var, raising=False)
+    monkeypatch.setenv("OPENCODE_API_KEY", "picker-test")
+    monkeypatch.setattr(tui.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("apsara_cli.cli.chat._load_stored_keys", lambda: None)
+    llama = next(entry for entry in MODELS if entry.model_id == "ollama/llama3.2")
+    monkeypatch.setattr(tui, "discover_ollama_models", lambda: [llama])
+    captured = {}
+
+    def make_app(**kwargs):
+        captured["app"] = Application(**kwargs)
+        return captured["app"]
+
+    monkeypatch.setattr(tui, "Application", make_app)
+    args = build_parser().parse_args([
+        "chat", "--workspace", str(tmp_path), "--model", "bunny", "--stateless", "--color",
+    ])
+    config = load_cli_config(str(tmp_path / "config.toml"), str(tmp_path))
+
+    def rows():
+        screen = captured["app"].renderer._last_screen if "app" in captured else None
+        if screen is None:
+            return []
+        return ["".join(cell.char for _, cell in sorted(row.items()))
+                for _, row in sorted(screen.data_buffer.items())]
+
+    async def until(predicate):
+        for _ in range(300):
+            if predicate(rows()):
+                return
+            await asyncio.sleep(.01)
+        raise AssertionError("\n".join(rows()))
+
+    def shows(text):
+        return lambda current: any(text in row for row in current)
+
+    async def exercise():
+        output = _BackgroundOutput(110, 34)
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
+            task = asyncio.create_task(tui.tui_loop(args, config))
+            try:
+                await until(shows("Describe a coding task"))
+                pipe.send_text("/models\r")
+                await until(shows("You are using this model"))
+                where = {name: next(y for y, row in enumerate(rows()) if name in row)
+                         for name in ("Ready to use", "Space Bunny Free", "Llama 3.2", "needs an API key")}
+                assert list(where.values()) == sorted(where.values())  # an installed local model is ready
+                assert not any("Big Pickle" in row for row in rows()[:where["needs an API key"]])  # retired
+                # Columns line up whatever the names' lengths.
+                prices = [row.index("$") for row in rows() if "add key" in row and "$" in row]
+                assert len(prices) > 3 and len(set(prices)) == 1
+
+                pipe.send_text("\x1b[A")  # Up wraps to the last row; the search stays visible.
+                await until(shows("No longer available"))
+                assert any("Search by name or provider" in row for row in rows())
+
+                pipe.send_text("opus 5")
+                await until(lambda current: any("opus 5" in row and "found" in row for row in current))
+                await until(shows("Enter asks for ANTHROPIC_API_KEY"))
+                pipe.send_text("zzz")
+                await until(shows("No models match."))
+                pipe.send_text("\r")  # Enter on an empty list does nothing.
+                await asyncio.sleep(.05)
+                assert shows("No models match.")(rows())
+                pipe.send_text("\x7f" * 9 + "qwen4")
+                await until(shows("ollama pull"))
+                pipe.send_text("\x03")
+                await until(shows("Khmer Dusk"))  # cancelling returns to the welcome screen
+            finally:
+                pipe.send_text("\x15\x04")
+                assert await asyncio.wait_for(task, 2) == 0
+
+    asyncio.run(exercise())
+
+
+def test_queue_drafts_and_command_panels(monkeypatch, tmp_path):
+    """Typing is never lost: tasks queue behind a turn and Ctrl+C clears before quitting."""
+    import threading
+
+    monkeypatch.setenv("TERM", "xterm-256color")
+    monkeypatch.setenv("OPENCODE_API_KEY", "queue-test")
+    monkeypatch.setattr(tui.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr("apsara_cli.cli.chat._load_stored_keys", lambda: None)
+    captured, ran, gate, outcome = {}, [], threading.Event(), {"next": ""}
+
+    def make_app(**kwargs):
+        captured["app"] = Application(**kwargs)
+        return captured["app"]
+
+    async def execute(instruction, model, history, options, ui):
+        ran.append(instruction)
+        while not gate.is_set():
+            await asyncio.sleep(.01)
+        ui.assistant(f"Finished {instruction}")
+        ui.set_turn_outcome(outcome["next"])
+        return [*history, {"role": "user", "content": instruction}], None
+
+    monkeypatch.setattr(tui, "Application", make_app)
+    monkeypatch.setattr(tui, "execute_instruction", execute)
+    args = build_parser().parse_args([
+        "chat", "--workspace", str(tmp_path), "--model", "bunny", "--stateless", "--color",
+    ])
+    config = load_cli_config(str(tmp_path / "config.toml"), str(tmp_path))
+
+    def rows():
+        screen = captured["app"].renderer._last_screen if "app" in captured else None
+        if screen is None:
+            return []
+        return ["".join(cell.char for _, cell in sorted(row.items()))
+                for _, row in sorted(screen.data_buffer.items())]
+
+    async def until(predicate):
+        for _ in range(400):
+            if predicate():
+                return
+            await asyncio.sleep(.01)
+        raise AssertionError((ran, "\n".join(rows())))
+
+    def shown(text):
+        return any(text in row for row in rows())
+
+    async def exercise():
+        output = _BackgroundOutput(110, 30)
+        with create_pipe_input() as pipe, create_app_session(input=pipe, output=output):
+            task = asyncio.create_task(tui.tui_loop(args, config))
+            try:
+                await until(lambda: shown("Describe a coding task"))
+                draft = lambda: captured["app"].current_buffer.text  # noqa: E731
+
+                # A long command opens at its title and says there is more below.
+                pipe.send_text("/help\r")
+                await until(lambda: shown("/help") and shown("CONVERSATION") and shown("more lines"))
+
+                # /clear also clears what is on screen.
+                pipe.send_text("/clear\r")
+                await until(lambda: shown("Session cleared") and not shown("CONVERSATION"))
+
+                # A task typed during a turn waits, then runs by itself.
+                pipe.send_text("first\r")
+                await until(lambda: ran == ["first"])
+                pipe.send_text("second\r")
+                await until(lambda: shown("Up next  second"))
+                gate.set()
+                await until(lambda: ran == ["first", "second"] and shown("Finished second"))
+                assert not shown("Up next")
+
+                # If the turn fails, the queued task comes back to be reviewed.
+                gate.clear()
+                outcome["next"] = "error"
+                pipe.send_text("third\r")
+                await until(lambda: ran[-1] == "third")
+                pipe.send_text("fourth\r")
+                await until(lambda: shown("Up next  fourth"))
+                gate.set()
+                await until(lambda: draft() == "fourth")
+                assert ran == ["first", "second", "third"]
+
+                # Ctrl+C clears a draft, then asks once more before quitting.
+                pipe.send_text("\x03")
+                await until(lambda: draft() == "")
+                pipe.send_text("\x03")
+                await until(lambda: shown("ctrl+c again to quit"))
+                assert not task.done()
+                pipe.send_text("\x03")
+                assert await asyncio.wait_for(task, 2) == 0
+            finally:
+                gate.set()
+                if not task.done():
+                    pipe.send_text("\x04")
+                    await asyncio.wait_for(task, 2)
 
     asyncio.run(exercise())

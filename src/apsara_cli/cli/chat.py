@@ -4,6 +4,7 @@ from getpass import getpass
 from io import StringIO
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Optional, TYPE_CHECKING
@@ -901,14 +902,14 @@ def handle_chat_command(
         for tool in tools:
             fn = tool.get("function", {})
             name = fn.get("name", "unknown")
-            desc = fn.get("description", "")
+            # The first sentence says what it does; the rest is written for the model.
+            desc = re.split(r"(?<=[.!?])\s+(?=[A-Z])", " ".join(str(fn.get("description", "")).split()), maxsplit=1)[0]
             ui.print_line(
                 f"  {ui.style('•', fg_ansi(p.thinking))} "
                 f"{ui.style(name, '1', fg_ansi(p.ink))}"
             )
             if desc:
-                short_desc = desc[:86] + "…" if len(desc) > 86 else desc
-                ui.print_line(f"    {ui.dim(short_desc)}")
+                ui.print_line(f"    {ui.dim(desc)}")
         ui.print_line()
         return True, current_model
 

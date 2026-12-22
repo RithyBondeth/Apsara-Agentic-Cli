@@ -19,8 +19,14 @@ from apsara_cli.shared.theme import KHMER_DUSK, fg_ansi, pixel_divider, time_of_
 
 _WORDMARK = "APSARA AGENTIC"
 _TRANSPARENT = "------"
-_CELL_WIDTH = 13  # One hexadecimal quadrant mask followed by two RGB colors.
-_QUADRANTS = " ▘▝▀▖▌▞▛▗▚▐▜▄▙▟█"
+_CELL_WIDTH = 13  # One base-36 glyph index followed by two RGB colors.
+# MUST match GLYPHS in scripts/welcome_scene.py.
+_GLYPHS = " ▘▝▀▖▌▞▛▗▚▐▜▄▙▟█▁▂▃▅▆▇▏▎▍▋▊▉"
+# Banner scenes, largest first: name, columns, rows.
+_SCENES = (("angkor_xl", 104, 14), ("angkor_l", 84, 14), ("angkor_m", 68, 12), ("angkor_s", 56, 11))
+# Rows the welcome screen needs around the scene: title, four rows of details, a
+# gap, the composer with its mode line, the status line, and some breathing room.
+WELCOME_ROWS = 14
 
 
 def brand_wordmark(ui: "ConsoleUI", *, upper: bool = False) -> str:
@@ -37,7 +43,7 @@ def brand_wordmark(ui: "ConsoleUI", *, upper: bool = False) -> str:
 @lru_cache(maxsize=12)
 def _welcome_art(scene: str, bg_hex: str = "") -> tuple[int, tuple[str, ...]]:
     asset = json.loads(files("apsara_cli.shared").joinpath("assets/welcome.json").read_text("utf-8"))
-    frame = asset.get(scene) or asset["angkor"]
+    frame = asset[scene]
     width = len(frame[0]) // _CELL_WIDTH
     surface_bg = (
         "48;2;" + ";".join(map(str, bytes.fromhex(bg_hex.lstrip("#"))))
@@ -48,8 +54,8 @@ def _welcome_art(scene: str, bg_hex: str = "") -> tuple[int, tuple[str, ...]]:
     for row in frame:
         cells = []
         for x in range(0, len(row), _CELL_WIDTH):
-            mask = int(row[x], 16)
-            if not mask:
+            glyph = int(row[x], 36)
+            if not glyph:
                 cells.append(f"\x1b[{surface_bg}m \x1b[0m" if surface_bg else " ")
                 continue
             foreground, background = row[x + 1:x + 7], row[x + 7:x + 13]
@@ -60,7 +66,7 @@ def _welcome_art(scene: str, bg_hex: str = "") -> tuple[int, tuple[str, ...]]:
                 codes += f";48;2;{rgb}"
             elif surface_bg:
                 codes += f";{surface_bg}"
-            cells.append(f"\x1b[{codes}m{_QUADRANTS[mask]}\x1b[0m")
+            cells.append(f"\x1b[{codes}m{_GLYPHS[glyph]}\x1b[0m")
         lines.append("".join(cells))
     return width, tuple(lines)
 
@@ -68,32 +74,24 @@ def _welcome_art(scene: str, bg_hex: str = "") -> tuple[int, tuple[str, ...]]:
 def welcome_art(
     ui: "ConsoleUI", width: int, rows: int, *, angkor: bool = False
 ) -> tuple[int, tuple[str, ...]]:
-    """Return the crisp Desktop idle sprite with the theme-matched Angkor Wat backdrop."""
+    """The largest Angkor Wat scene that fits, or the small head sprite."""
     from apsara_cli.shared.mascot import ascii_required
 
-    if rows < 29 or width < 22 or not ui.mascot.enabled or not ui.use_color or ascii_required():
+    if width < 22 or not ui.mascot.enabled or not ui.use_color or ascii_required():
         return 0, ()
     try:
-        _QUADRANTS.encode(sys.stdout.encoding or "utf-8")
+        _GLYPHS.encode(sys.stdout.encoding or "utf-8")
     except UnicodeEncodeError:
         return 0, ()
     p = getattr(ui, "palette", KHMER_DUSK)
     if angkor and width >= 56:
-        if p.mode == "light":
-            if width >= 76 and rows >= 38:
-                scene = "angkor_hd_light"
-            elif width >= 68:
-                scene = "angkor_light"
-            else:
-                scene = "angkor_compact_light"
-        else:
-            if width >= 76 and rows >= 38:
-                scene = "angkor_hd"
-            elif width >= 68:
-                scene = "angkor"
-            else:
-                scene = "angkor_compact"
-        return _welcome_art(scene, p.canvas)
+        suffix = "_light" if p.mode == "light" else ""
+        for name, scene_width, scene_rows in _SCENES:
+            if width >= scene_width and rows >= scene_rows + WELCOME_ROWS:
+                return _welcome_art(name + suffix, p.canvas)
+        return 0, ()
+    if rows < 29:
+        return 0, ()
     return _welcome_art("mascot", p.canvas)
 
 
@@ -164,7 +162,7 @@ def render_welcome_banner(ui: "ConsoleUI", config: "CliConfig") -> list[str]:
     terminal = max(12, min(terminal_width(), 112))
     lines: list[str] = [""]
 
-    art_width, art = welcome_art(ui, min(terminal - 4, 84), shutil.get_terminal_size().lines, angkor=True)
+    art_width, art = welcome_art(ui, terminal - 4, shutil.get_terminal_size().lines, angkor=True)
     title = config.ui.welcome_title
     if art:
         art_pad = " " * max((terminal - art_width) // 2, 2)

@@ -403,12 +403,12 @@ def test_tui_live_theme_switch_mode_cycle_starters_and_command_palette(monkeypat
 
                 # 6. Ctrl+K opens Command Palette, filtering and toggling theme back to Khmer Dusk!
                 pipe.send_text("\x0b")  # Ctrl+K
-                await wait_for(lambda: any("Command Palette" in r for r in rows()), "command palette open")
+                await wait_for(lambda: any("Command palette" in r for r in rows()), "command palette open")
                 pipe.send_text("khmer")
                 await wait_for(lambda: any("Switch to Khmer Dusk" in r for r in rows()), "filtered theme entry")
                 pipe.send_text("\r")
                 await wait_for(lambda: output.cells[0][0] == "12151e", "switched back to dark via palette")
-                assert not any("Command Palette" in r for r in rows())
+                assert not any("Command palette" in r for r in rows())
             finally:
                 pipe.send_text("\x04")
                 assert await asyncio.wait_for(task, 3) == 0

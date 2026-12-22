@@ -82,7 +82,7 @@ def test_tui_answer_sits_on_the_canvas_under_a_turn_header():
 
     lines = ui.rendered_lines()
     output = "\n".join(lines)
-    assert "◆ Apsara" in output
+    assert "◆  Apsara" in output
     assert "▌" not in output
     assert "TUI Ready" in output
     assert "• shared renderer" in output
@@ -111,22 +111,22 @@ def test_responsive_answer_is_cached_until_width_changes(monkeypatch):
 
     ui.rendered_lines()
     ui.rendered_lines()
-    assert calls == [73]
+    assert calls == [72]
 
     ui.app.output.columns = 120
     ui.rendered_lines()
-    assert calls == [73, 113]
+    assert calls == [72, 112]
 
 
-def test_tui_user_turn_uses_the_filled_question_card():
+def test_tui_user_turn_sits_in_a_rounded_box():
     ui = TuiConsoleUI(use_color=False, typing_delay=0)
     ui.app = _FakeApplication()
 
     ui.append_user_message("Explain this code")
 
     output = "\n".join(ui.rendered_lines())
-    assert "▌" in output
-    assert "Explain this code" in output
+    assert "╭─" in output and "─╯" in output and "▌" not in output
+    assert "│ ❯ Explain this code" in output
     assert "you" not in output
     assert ui.content_width() == 80
     assert max(len(line) for line in ui.rendered_lines()) <= 77
@@ -143,7 +143,7 @@ def test_tool_calls_group_live_and_turn_text_before_them_becomes_narration():
     ui.on_agent_event({"type": "tool_call", "name": "verify_project", "arguments": {"phase": "baseline"}})
     running = "\n".join(ui.rendered_lines())
     assert "Running verify_project" in running
-    assert "│ I'll read calc.py first." in running
+    assert "    I'll read calc.py first." in running
 
     ui.tool_result_activity("read_file", True, "2 lines read")
     ui.tool_result_activity("verify_project", False, "Error: no checks")
@@ -153,7 +153,7 @@ def test_tool_calls_group_live_and_turn_text_before_them_becomes_narration():
     ui.finish_turn(model_label="Big Pickle")
 
     output = "\n".join(ui.rendered_lines())
-    assert output.count("◆ Apsara") == 1
+    assert output.count("◆  Apsara") == 1
     assert "Used 2 tools · 1 failed" in output
     assert "✓ read_file" in output and "calc.py" in output and "2 lines read" in output
     assert "■ verify_project" in output and "Error: no checks" in output
@@ -223,7 +223,8 @@ def test_tui_detects_when_default_model_needs_inline_key(monkeypatch):
 
 
 def test_welcome_panel_never_exceeds_terminal_width():
-    assert _welcome_panel_width(120) == 84
+    assert _welcome_panel_width(120) == 104
+    assert _welcome_panel_width(300) == 104  # the widest scene
     assert _welcome_panel_width(80) == 64
     assert 1 <= _welcome_panel_width(30) < 30
     assert _welcome_panel_width(1) == 1
@@ -479,7 +480,7 @@ def test_restored_history_shows_conversation_but_hides_tool_internals():
 
     output = "\n".join(ui.rendered_lines())
     assert "Resumed 1 prior turn" in output
-    assert "▌" in output and "Fix the bug" in output and "◆ Apsara" in output
+    assert "❯ Fix the bug" in output and "◆  Apsara" in output
     assert "Fixed" in output and "The bug is resolved." in output
     assert "I will inspect it" not in output
     assert "secret tool output" not in output
@@ -534,13 +535,14 @@ def test_error_card_lists_next_steps_as_command_rows(capsys):
     assert any("→ /models" in line and "Switch to another model" in line for line in lines)
 
 
-def test_tui_error_card_is_a_solid_tinted_block_that_reflows():
+def test_tui_error_card_is_a_solid_panel():
     ui = TuiConsoleUI(use_color=True)
     ui.app = SimpleNamespace(invalidate=lambda: None)
     ui.error_panel("Your API key has expired", "Create a new key.", "", [("/key set opencode", "Paste a new key"), ("/models", "Switch to another model")])
     card = [line for line in ui.rendered_lines() if line]
     plain = [Text.from_ansi(line).plain for line in card]
-    assert plain[0].startswith("  ▌") and all(row.startswith("  ▌") for row in plain)
+    assert plain[0].strip() == "Error"
+    assert all("\x1b[48;2;" in line for line in card)
     assert len({Text.from_ansi(line).cell_len for line in card}) == 1  # every row padded to the same width
     assert any("Your API key has expired" in row for row in plain)
     assert any("→ /key set opencode" in row and "Paste a new key" in row for row in plain)
@@ -557,7 +559,7 @@ def _sidebar_plain(ui: TuiConsoleUI, model: str = "opencode/big-pickle") -> str:
 def test_sidebar_shows_only_live_sections_and_points_to_commands():
     ui = TuiConsoleUI(use_color=False)
     plain = _sidebar_plain(ui)
-    for section in ("CONTEXT", "CHANGES"):
+    for section in ("Context", "Changes"):
         assert section in plain
     for gone in ("THIS TURN", "MODEL ", "SESSION", "WORKSPACE", "KEYS", "in/out", "cost"):
         assert gone not in plain
@@ -578,12 +580,93 @@ def test_sidebar_lists_files_changed_this_session():
 
 def test_sidebar_raises_attention_only_when_needed():
     ui = TuiConsoleUI(use_color=False)
-    assert "ATTENTION" not in _sidebar_plain(ui)
+    assert "Attention" not in _sidebar_plain(ui)
     ui._run_budget = {
         "steps_used": 22, "step_limit": 25, "tool_calls_used": 1, "tool_call_limit": 50,
         "reported_usage": 0, "estimated_usage": 0, "usage_limit": 100_000, "phase": "implement",
     }
     ui.mascot.begin_turn()
     plain = _sidebar_plain(ui)
-    assert "ATTENTION" in plain and "88% of steps used" in plain and "/details" in plain
-    assert "PLAN" in plain and "✓ Explore" in plain and "● Implement" in plain and "○ Verify" in plain
+    assert "Attention" in plain and "88% of steps used" in plain and "/details" in plain
+    assert "Plan" in plain and "✓ Explore" in plain and "● Implement" in plain and "○ Verify" in plain
+
+
+def test_boxes_stay_aligned_with_khmer_cjk_and_emoji():
+    from prompt_toolkit.utils import get_cwidth
+
+    message = "សូមពន្យល់កូដនេះ 日本語のとても長いテキストです 🎉 " * 4 + "end"
+    for columns in (30, 60, 120):
+        ui = TuiConsoleUI(use_color=False, typing_delay=0)
+        ui.app = _FakeApplication(columns=columns)
+        ui.sidebar_visible = False
+        ui.append_user_message(message)
+        card = [line for line in ui.rendered_lines() if line]
+        assert len({get_cwidth(line) for line in card}) == 1
+        shown = "".join(line[6:-2] for line in card[1:-1])
+        assert "".join(shown.split()) == "".join(message.split())  # wrapped, never cut
+
+
+def test_clip_cells_keeps_colour_codes_whole():
+    from apsara_cli.shared.theme import cell_width, clip_cells
+
+    clipped = clip_cells("\x1b[31mabcdefgh\x1b[0m", 5)
+    assert clipped == "\x1b[31mabcd…\x1b[0m"
+    assert cell_width(clipped) == 5
+    assert clip_cells("abc", 5) == "abc"
+
+
+def test_box_falls_back_to_ascii():
+    from apsara_cli.shared.theme import box_lines
+
+    assert box_lines(["hi"], 12, border_hex="#ffffff", title="T", use_color=False, ascii_only=True) == [
+        "+- T ------+",
+        "| hi       |",
+        "+----------+",
+    ]
+
+
+def test_solid_panel_fills_every_cell_without_line_characters():
+    from apsara_cli.shared.theme import KHMER_DUSK, bg_ansi, box_lines, cell_width, fg_ansi, sgr
+
+    p = KHMER_DUSK
+    body = [f"{sgr('ok', fg_ansi(p.success), use_color=True)} done", "ខ្មែរ 日本語 🎉", "x" * 80]
+    lines = box_lines(body, 30, border_hex=p.warning, title="T", right="now", palette=p)
+    assert len(lines) == 4  # title row and body only
+    assert {cell_width(line) for line in lines} == {30}
+    assert not any(char in "".join(lines) for char in "╭╮╰╯│─")
+    # The state bar leads each row, and the fill resumes after styled text.
+    assert all(line.startswith(f"\x1b[{bg_ansi(p.warning)}m ") for line in lines)
+    assert f"\x1b[0m\x1b[{bg_ansi(p.card)}m done" in lines[1]
+    assert "now" in box_lines(["hi"], 30, border_hex=p.border_strong, right="now", palette=p)[0]
+
+
+def test_wrap_styled_keeps_words_colour_and_columns():
+    from apsara_cli.shared.theme import cell_width, wrap_styled
+
+    row = "  \x1b[1m/turns\x1b[0m    \x1b[2mList atomic checkpoints grouped by agent turn\x1b[0m"
+    lines = wrap_styled(row, 34)
+    plain = [Text.from_ansi(line).plain for line in lines]
+    assert " ".join(" ".join(plain).split()) == "/turns List atomic checkpoints grouped by agent turn"
+    assert all(cell_width(line) <= 34 for line in lines)
+    assert all(line.startswith(" " * 12) and line[12] != " " for line in plain[1:])  # under the text
+    assert all("\x1b[2m" in line for line in lines)
+    assert "".join(part.strip() for part in wrap_styled("x" * 50, 20)) == "x" * 50  # no space to break at
+    assert wrap_styled("short", 20) == ("short",)
+    # When the last column has no room, it drops below instead of squeezing in.
+    assert [r.rstrip() for r in wrap_styled("  /theme [dark|light]    Switch the colours now", 28)] == [
+        "  /theme [dark|light]", "    Switch the colours now",
+    ]
+
+
+def test_panels_leave_room_around_their_text():
+    from apsara_cli.shared.theme import KHMER_DUSK as p, box_lines
+
+    def panel(**kwargs):
+        lines = box_lines(["hello"], 30, border_hex=p.border_strong, palette=p, **kwargs)
+        return [Text.from_ansi(line).plain for line in lines]
+
+    blank = " " * 30
+    text = "   hello".ljust(30)
+    assert panel(title="Title", pad=True) == ["   Title".ljust(30), blank, text, blank]
+    assert panel(pad=True) == [blank, text, blank]
+    assert panel() == [text]  # tight windows keep the rows for content

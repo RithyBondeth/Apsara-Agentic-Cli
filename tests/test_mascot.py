@@ -48,14 +48,16 @@ def test_welcome_uses_the_sprite_only_when_it_fits(monkeypatch):
     assert full[-1] == compact[-1] == ui.style("APSARA AGENTIC", "1")
     assert any("48;2;" in line for line in full[:-1])
     assert any(glyph in "".join(full[:-1]) for glyph in "▘▝▖▌▞▛▗▚▐▜▙▟")
-    scene_width, scene = banner.welcome_art(ui, 84, 36, angkor=True)
-    assert scene_width == 68
-    assert len(scene) == 12
-    assert len(set(re.findall(r"38;2;[0-9;]+", "".join(scene)))) > 100
-    compact_width, compact_scene = banner.welcome_art(ui, 64, 30, angkor=True)
-    assert compact_width == 56
-    assert len(compact_scene) == 11
-    assert banner.welcome_art(ui, 68, 30, angkor=True)[0] == 68
+    # Each size appears as soon as its columns and rows (scene + 14) are free.
+    for width, rows, expected in [
+        (104, 28, (104, 14)), (104, 27, (68, 12)), (84, 28, (84, 14)), (84, 27, (68, 12)),
+        (68, 26, (68, 12)), (68, 25, (56, 11)), (56, 25, (56, 11)),
+    ]:
+        scene_width, scene = banner.welcome_art(ui, width, rows, angkor=True)
+        assert (scene_width, len(scene)) == expected
+        assert len(set(re.findall(r"38;2;[0-9;]+", "".join(scene)))) > 100
+        assert all(len(re.sub(r"\x1b\[[0-9;]*m", "", line)) == scene_width for line in scene)
+    assert banner.welcome_art(ui, 56, 24, angkor=True) == (0, ())
     assert banner.welcome_art(ui, 48, 30, angkor=True)[0] == 20
     assert banner.welcome_art(ui, 80, 24, angkor=True) == (0, ())
     assert banner.welcome_logo_lines(ui, 80, 24) == full[-1:]
