@@ -255,14 +255,13 @@ async def _run_agent_stream(
 
     full_system_prompt = SYSTEM_PROMPT
     
-    # Load workspace-specific instructions
-    try:
-        inst_path = _workspace_root() / ".apsara" / "instructions.md"
-        if inst_path.exists():
-            custom_instructions = inst_path.read_text(encoding="utf-8")
-            full_system_prompt += f"\n\nFOLLOW THESE ADDITIONAL WORKSPACE-SPECIFIC RULES:\n{custom_instructions}"
-    except Exception:
-        pass
+    # AGENTS.md, CLAUDE.md and Apsara's own file. A model with a small window
+    # gets less of them, so the task itself still fits.
+    from apsara_cli.cli.history import input_token_budget
+    from apsara_cli.engine.instructions import MAX_SHARED_CHARS, instructions_prompt, load_instructions
+    full_system_prompt += instructions_prompt(load_instructions(
+        _workspace_root(), max_chars=min(MAX_SHARED_CHARS, input_token_budget(model)),
+    ))
 
     try:
         from apsara_cli.engine.memory import read_memory

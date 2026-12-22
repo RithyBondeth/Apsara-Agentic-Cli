@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 
 from apsara_cli.cli.options import detect_model_credentials
 from apsara_cli.cli.session import get_sessions_dir
+from apsara_cli.engine.instructions import instructions_label, load_instructions
 from apsara_cli.engine.tools import agent_runtime_context, execute_tool, get_agent_tools
 from apsara_cli.shared.types import DoctorCheckResult
 
@@ -153,12 +154,14 @@ def run_workspace_checks(options, config, args) -> list:
     if options.workspace_root.exists() and options.workspace_root.is_dir():
         results.append(DoctorCheckResult("workspace", "pass", f"Workspace exists at {options.workspace_root}."))
         
-        # Check for team instructions
-        inst_file = options.workspace_root / ".apsara" / "instructions.md"
-        if inst_file.exists():
-            results.append(DoctorCheckResult("instructions", "pass", "Found team-specific instructions file."))
+        project_rules = load_instructions(options.workspace_root)
+        if project_rules:
+            results.append(DoctorCheckResult("instructions", "pass", f"Using {instructions_label(project_rules)}."))
         else:
-            results.append(DoctorCheckResult("instructions", "warn", "No .apsara/instructions.md found. Using default system prompt."))
+            results.append(DoctorCheckResult(
+                "instructions", "warn",
+                "No AGENTS.md, CLAUDE.md or .apsara/instructions.md found. Using default system prompt.",
+            ))
     elif options.workspace_root.exists():
         results.append(DoctorCheckResult("workspace", "fail", f"Workspace path exists but is not a directory: {options.workspace_root}."))
     else:
