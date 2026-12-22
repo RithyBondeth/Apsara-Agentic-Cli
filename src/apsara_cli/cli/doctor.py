@@ -253,6 +253,8 @@ def run_workspace_checks(options, config, args) -> list:
     if env_vars is None:
         status = "pass" if provider == "ollama" else "warn"
         results.append(DoctorCheckResult("credentials", status, note))
+        if provider == "ollama":
+            results.append(check_local_model(options.model))
     else:
         present = [ev for ev in env_vars if os.environ.get(ev)]
         if present:
@@ -261,6 +263,21 @@ def run_workspace_checks(options, config, args) -> list:
             results.append(DoctorCheckResult("credentials", "fail", f"{note} Missing any of: {', '.join(env_vars)}."))
 
     return results
+
+
+def check_local_model(model: str) -> DoctorCheckResult:
+    """Whether Ollama is running and has the selected model installed."""
+    from apsara_cli.engine.local_models import discover_ollama_models
+    from apsara_cli.engine.models import resolve_model_id
+
+    model_id = resolve_model_id(model).removesuffix(":latest")
+    installed = discover_ollama_models()
+    if installed is None:
+        return DoctorCheckResult("local-model", "fail", "Ollama is not running. Open the Ollama app or run `ollama serve`.")
+    if model_id not in {entry.model_id for entry in installed}:
+        return DoctorCheckResult(
+            "local-model", "fail", f"Model not installed. Run `ollama pull {model_id.split('/', 1)[1]}`.")
+    return DoctorCheckResult("local-model", "pass", "Ollama is running and the model is installed.")
 
 
 async def run_live_probe(options: "ResolvedOptions") -> DoctorCheckResult:

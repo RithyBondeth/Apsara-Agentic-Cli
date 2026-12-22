@@ -72,7 +72,7 @@ async def _verify_key(model: str, env_var: str, api_key: str) -> tuple[Optional[
         await litellm.acompletion(
             model=resolved_model,
             messages=[{"role": "user", "content": "ping"}],
-            max_tokens=1,
+            max_tokens=16,  # OpenAI's Responses API rejects anything lower
             timeout=30,
             **provider_options,
         )

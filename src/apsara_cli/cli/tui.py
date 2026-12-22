@@ -55,6 +55,7 @@ from prompt_toolkit.layout.processors import (
 from prompt_toolkit.styles import DynamicStyle
 from prompt_toolkit.widgets import Frame
 
+from apsara_cli.engine.local_models import discover_ollama_models
 from apsara_cli.cli.banner import banner_taglines, brand_wordmark, welcome_art
 from apsara_cli.cli.chat import (
     build_mode_line,
@@ -2682,6 +2683,10 @@ async def tui_loop(args: object, config: object) -> int:
             return False
 
         selectable = [i for i, (_, mid) in enumerate(rows) if mid is not None]
+        if not selectable:
+            picker.update(rows=rows, selectable=[], selected=0)
+            _render_picker()
+            return True
         previous_id = None
         if picker["rows"] and picker["selected"] < len(picker["rows"]):
             previous_id = picker["rows"][picker["selected"]][1]
@@ -2711,6 +2716,7 @@ async def tui_loop(args: object, config: object) -> int:
     async def _run_model_picker(filt: str) -> None:
         picker["rows"] = []
         picker["selected"] = 0
+        await asyncio.to_thread(discover_ollama_models)
         if not _apply_picker_filter(filt):
             ui.warning(f"No models match '{filt}'. Try a provider like 'openai', 'groq', 'anthropic'.")
             return
