@@ -69,6 +69,20 @@ jobs:
         run: python -m pip install --upgrade pip build pipx
       - name: Build release wheel
         run: python -m build --wheel
+      # pipx refuses an interpreter whose parent folders other accounts can
+      # change, and hosted runners leave some of those folders world-writable.
+      - name: Tighten the interpreter's folder permissions
+        if: runner.os != 'Windows'
+        shell: python
+        run: |
+          import subprocess, sys
+          from pathlib import Path
+
+          python = Path(sys.executable)
+          for path in {p for q in (python, python.resolve()) for p in (q, *q.parents)}:
+              if path.stat().st_mode & 0o022:
+                  print("chmod go-w", path, flush=True)
+                  subprocess.run(["sudo", "chmod", "go-w", str(path)], check=True)
       - name: Test install, first run, upgrade, and uninstall
         run: python scripts/pipx_smoke.py
 

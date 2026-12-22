@@ -6,7 +6,8 @@ import json
 import asyncio
 from typing import Any, AsyncGenerator
 import litellm
-from apsara_cli.engine.models import DEFAULT_MODEL, resolve_litellm_request
+from apsara_cli.engine.models import DEFAULT_MODEL, lookup_model, resolve_litellm_request
+from apsara_cli.engine.budget import current_budget
 from apsara_cli.engine.tools import get_request_tools
 from apsara_cli.engine.model_capabilities import model_capabilities, completion_limit, compatibility_error
 
@@ -19,6 +20,24 @@ litellm.return_response_headers = True
 # Max tokens per completion. Kept generous enough to avoid truncating
 # multi-step tool calls and longer code responses; override per-call if needed.
 DEFAULT_MAX_COMPLETION_TOKENS = 4096
+# Models that always reason spend output tokens on it before they answer.
+THINKING_MAX_COMPLETION_TOKENS = 16_384
+
+
+def _stream_token_limit(model: str, requested: int, messages: list[dict]) -> int:
+    """Give reasoning models room to answer, within what the turn may still use."""
+    entry = lookup_model(model)
+    if requested != DEFAULT_MAX_COMPLETION_TOKENS or entry is None or not entry.thinks:
+        return completion_limit(model, requested)
+    prompt_tokens = estimate_request_tokens(messages, model=model)
+    room = [THINKING_MAX_COMPLETION_TOKENS]
+    window = model_capabilities(model).context_window
+    if window:
+        room.append(window - prompt_tokens)
+    budget = current_budget()
+    if budget is not None:
+        room.append(budget.remaining_usage - prompt_tokens)
+    return completion_limit(model, max(requested, min(room)))
 DEFAULT_LLM_CALL_TIMEOUT = 180.0
 
 _RETRY_DELAYS = [5, 15, 30]
@@ -267,13 +286,14 @@ async def call_llm_stream(
     for attempt in range(len(_RETRY_DELAYS) + 1):
         try:
             model_capabilities(model).require(tools=True, streaming=True)
+            token_limit = _stream_token_limit(model, max_completion_tokens, messages)
             resolved_model, provider_options = resolve_litellm_request(model)
             response = await litellm.acompletion(
                 model=resolved_model,
                 messages=messages,
                 tools=get_request_tools() if tools is None else tools,
                 tool_choice="auto",
-                max_tokens=completion_limit(model, max_completion_tokens),
+                max_tokens=token_limit,
                 stream=True,
                 stream_options={"include_usage": True},
                 **provider_options,

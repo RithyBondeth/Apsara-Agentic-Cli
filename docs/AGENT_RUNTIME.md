@@ -146,6 +146,30 @@ change; current provider pricing applies. `models.dev` currently reports a
 ceiling. The probe is not evidence of coding quality. The paid MiniMax M2.5
 entry is marked deprecated according to OpenCode's current documentation.
 
+On 2026-12-22 `space-bunny-free` was missing from OpenCode's published model list,
+and OpenCode's documentation said free chat models require its own client. The
+default is unchanged, but it may stop working; check with `apsara doctor --live`.
+
+### Model levels
+
+`/models` and `models/list` group models as frontier, balanced, fast and low cost,
+local, and older. The level describes capability; `tier` (free, paid, local) still
+describes billing and still limits automatic fallback. "Free quota" models are
+billed at the provider's rates when the key belongs to a paid account.
+
+GPT-6 models go through OpenAI's Responses API, which their tool calling requires,
+with response storage turned off. DeepSeek runs with thinking disabled, because its
+thinking mode rejects tool conversations that omit earlier reasoning.
+
+### Local models
+
+Apsara finds models installed in Ollama and needs no key for them. Only models that
+support tool calling can be selected. Apsara asks Ollama for a 65,536-token context,
+or the model's maximum if smaller, because Ollama's default can be as low as 4,096.
+Set `APSARA_OLLAMA_CONTEXT` to a smaller number if the computer runs out of memory,
+and `OLLAMA_API_BASE` if Ollama is not at `http://127.0.0.1:11434`. Models that
+Ollama runs in its cloud are not listed, since prompts would leave the computer.
+
 ## Extensibility and evaluation
 
 Repository maps and symbol search cover common Python, JavaScript/TypeScript,

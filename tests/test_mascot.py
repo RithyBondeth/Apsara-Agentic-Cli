@@ -42,8 +42,9 @@ def test_welcome_uses_the_sprite_only_when_it_fits(monkeypatch):
     ui = ConsoleUI(use_color=True)
     full = banner.welcome_logo_lines(ui, 104, 40)
     compact = banner.welcome_logo_lines(ui, 80, 30)
-    assert len(full) == 11
-    assert len(compact) == 11
+    # Standalone art is the 20x14-cell head-and-crown portrait plus the wordmark.
+    assert len(full) == 15
+    assert len(compact) == 15
     assert full[-1] == compact[-1] == ui.style("APSARA AGENTIC", "1")
     assert any("48;2;" in line for line in full[:-1])
     assert any(glyph in "".join(full[:-1]) for glyph in "▘▝▖▌▞▛▗▚▐▜▙▟")
@@ -55,7 +56,7 @@ def test_welcome_uses_the_sprite_only_when_it_fits(monkeypatch):
     assert compact_width == 56
     assert len(compact_scene) == 11
     assert banner.welcome_art(ui, 68, 30, angkor=True)[0] == 68
-    assert banner.welcome_art(ui, 48, 30, angkor=True)[0] == 13
+    assert banner.welcome_art(ui, 48, 30, angkor=True)[0] == 20
     assert banner.welcome_art(ui, 80, 24, angkor=True) == (0, ())
     assert banner.welcome_logo_lines(ui, 80, 24) == full[-1:]
     assert banner.welcome_logo_lines(ui, 12, 40) == [ui.style("APSARA", "1")]

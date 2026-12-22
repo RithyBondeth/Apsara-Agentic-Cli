@@ -226,6 +226,16 @@ def classify_tool_risk(tool_name: str) -> ToolRisk:
     return ToolRisk.READ
 
 
+# These look like reads but start programs that can run the project's own code.
+_RUNS_WORKSPACE_CODE = frozenset({"lsp_go_to_definition", "lsp_find_references"})
+
+
+def _blocked_in_read_only(tool_name: str) -> bool:
+    if tool_name.startswith("mcp__"):
+        return False  # Decided per call, from what the server says about the tool.
+    return classify_tool_risk(tool_name) is not ToolRisk.READ or tool_name in _RUNS_WORKSPACE_CODE
+
+
 def request_workspace_trust(
     key: str,
     digest: str,
@@ -267,6 +277,8 @@ def _load_local_plugins() -> list[dict[str, Any]]:
     request_workspace_trust.
     """
     plugins: list = []
+    if _read_only():
+        return plugins  # Plugins are arbitrary code, and loading one runs it.
     workspace = _workspace_root()
     tools_dir = workspace / ".apsara" / "tools"
     if not tools_dir.is_dir():
@@ -1486,6 +1498,8 @@ def code_diagnostics(path: str = "", project: bool = False) -> str:
     """Run syntax diagnostics for a file or an explicit native project check."""
     from apsara_cli.engine.intelligence import format_diagnostics, project_diagnostics, syntax_diagnostics
     if project:
+        if _read_only():
+            return "Error: Project checkers are disabled in read-only mode because they can run workspace code."
         checker, issues = project_diagnostics(_workspace_root())
         if checker == "none":
             return "No supported project checker found (pyright, tsc, go, or cargo)."
@@ -1628,12 +1642,24 @@ def _tool_definition(
     return definition
 
 
+def _offered_tools() -> list[Dict[str, Any]]:
+    """Tools worth showing the model: none that read-only mode would refuse."""
+    tools = get_agent_tools()
+    if not _read_only():
+        return tools
+    return [
+        tool for tool in tools
+        if not _blocked_in_read_only(tool["function"]["name"])
+        and tool["function"]["name"] != "request_critic"  # Nothing to review.
+    ]
+
+
 def get_request_tools() -> list[Dict[str, Any]]:
     """Only core and explicitly discovered schemas enter the model request."""
     from apsara_cli.engine.capabilities import CORE_TOOLS, current_capabilities
     state = current_capabilities()
     names = CORE_TOOLS | (state.tools if state is not None else set())
-    return [tool for tool in get_agent_tools() if tool["function"]["name"] in names]
+    return [tool for tool in _offered_tools() if tool["function"]["name"] in names]
 
 
 def discover_tools(query: str, limit: int = 5) -> str:
@@ -1643,7 +1669,7 @@ def discover_tools(query: str, limit: int = 5) -> str:
         return "Error: Supply a non-empty query and a limit between 1 and 8."
     terms = query.lower().replace("_", " ").split()
     ranked = []
-    for tool in get_agent_tools():
+    for tool in _offered_tools():
         function = tool["function"]
         name = function["name"]
         description = function.get("description", "")
@@ -2234,6 +2260,8 @@ def execute_tool(tool_name: str, arguments: Dict[str, Any]) -> str:
     registry = get_tool_registry()
     if tool_name not in registry:
         return f"Error: Tool '{tool_name}' not found."
+    if _read_only() and _blocked_in_read_only(tool_name):
+        return f"Error: '{tool_name}' is disabled in read-only mode."
 
     try:
         func = registry[tool_name]

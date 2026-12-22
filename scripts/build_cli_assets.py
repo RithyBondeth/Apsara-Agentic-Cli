@@ -127,6 +127,40 @@ def build_apsara_sheet() -> Image.Image:
     return sheet
 
 
+# Head-and-crown crops of the 160x220 Desktop idle sprite (source pixels).
+# The full crop adds the smile and collar; below ~26 sub-pixels those blur
+# into a dark smudge, so smaller portraits stop at the chin.
+HEAD_CROP = (44, 6, 116, 108)
+HEAD_CROP_SMALL = (46, 8, 114, 100)
+SMALL_HEAD_SUB_ROWS = 26
+# Terminal sub-pixels (half a cell each way) are about twice as tall as wide.
+SUBPIXEL_ASPECT = 2.0
+
+
+def apsara_head(sub_h: int, state_file: str = "idle.png") -> Image.Image:
+    """Return the Apsara head portrait as RGBA, `sub_h` terminal sub-pixels tall."""
+    with Image.open(DESKTOP_STATES / state_file) as raw:
+        crop = HEAD_CROP if sub_h >= SMALL_HEAD_SUB_ROWS else HEAD_CROP_SMALL
+        head = raw.convert("RGBA").crop(crop)
+    sub_h -= sub_h % 2
+    sub_w = round(sub_h * SUBPIXEL_ASPECT * head.width / head.height)
+    sub_w += sub_w % 2
+
+    # Premultiply so transparent edges don't drag dark fringes into the colors.
+    premultiplied = Image.new("RGBA", head.size, (0, 0, 0, 0))
+    premultiplied.alpha_composite(head)
+    rgb = premultiplied.resize((sub_w, sub_h), Image.Resampling.BOX)
+    alpha = rgb.getchannel("A").point(
+        lambda a: 0 if a < 72 else min(255, int(255 * ((a / 255.0) ** 0.6)))
+    )
+    color = ImageEnhance.Color(rgb.convert("RGB")).enhance(1.08)
+    color = ImageEnhance.Contrast(color).enhance(1.10)
+    color = color.filter(ImageFilter.UnsharpMask(radius=0.6, percent=110, threshold=2))
+    sprite = color.convert("RGBA")
+    sprite.putalpha(alpha)
+    return sprite
+
+
 def _angkor_scene(mode: str, cols: int, rows: int) -> Image.Image:
     """Build a crisp, aspect-accurate Angkor Wat panorama with a petite, ultra-detailed Apsara."""
     sub_w, sub_h = cols * 2, rows * 2
@@ -242,30 +276,17 @@ def _angkor_scene(mode: str, cols: int, rows: int) -> Image.Image:
                 px = scene_rgba.getpixel((x, y))
                 scene_rgba.putpixel((x, y), (*blend_rgb(canvas_rgb, px[:3], fade * 0.85 + 0.15), 255))
 
-    # Petite, ultra-detailed Apsara poised gracefully in the lower-right foreground (~63% height)
-    with Image.open(DESKTOP_STATES / "idle.png") as raw_idle:
-        idle = raw_idle.convert("RGBA").crop((8, 2, 152, 218))
+    # At banner size a full-body sprite collapses into noise, so the scene shows
+    # the Apsara's head and crown, rising from the lower-right edge of the frame.
+    sprite = apsara_head(sub_h - 2)
+    sp_w, sp_h = sprite.size
+    dest_x = (sub_w - sp_w - (8 if cols >= 68 else 5)) & ~1
+    dest_y = sub_h - sp_h - 1
 
-    sp_h = max(14, round(sub_h * 0.63))
-    sp_w = round(sp_h * 2.0 * (idle.width / idle.height))
-    sp_w -= sp_w % 2
-    sp_h -= sp_h % 2
-
-    sprite_rgb = idle.convert("RGB").resize((sp_w, sp_h), Image.Resampling.LANCZOS)
-    sprite_rgb = ImageEnhance.Contrast(sprite_rgb).enhance(1.12)
-    sprite_rgb = sprite_rgb.filter(ImageFilter.UnsharpMask(radius=0.55, percent=125, threshold=2))
-    sprite_a = idle.getchannel("A").resize((sp_w, sp_h), Image.Resampling.LANCZOS)
-    sprite_a = sprite_a.point(lambda a: 0 if a < 70 else min(255, int(255 * ((a / 255.0) ** 0.70))))
-    sprite = sprite_rgb.convert("RGBA")
-    sprite.putalpha(sprite_a)
-
-    dest_x = (sub_w - sp_w - (6 if cols >= 68 else 4)) & ~1
-    dest_y = (sub_h - sp_h - 1) & ~1
-
-    halo = sprite_a.filter(ImageFilter.GaussianBlur(radius=2.0))
+    halo = sprite.getchannel("A").filter(ImageFilter.GaussianBlur(radius=2.4))
     glow_rgb = (242, 206, 144) if mode == "dark" else (252, 249, 240)
     glow = Image.new("RGBA", sprite.size, (*glow_rgb, 0))
-    glow.putalpha(halo.point(lambda a: int(a * (0.45 if mode == "dark" else 0.72))))
+    glow.putalpha(halo.point(lambda a: int(a * (0.40 if mode == "dark" else 0.70))))
     scene_rgba.alpha_composite(glow, dest=(dest_x, dest_y))
     scene_rgba.alpha_composite(sprite, dest=(dest_x, dest_y))
     return scene_rgba
@@ -273,17 +294,8 @@ def _angkor_scene(mode: str, cols: int, rows: int) -> Image.Image:
 
 def build_welcome_json() -> dict[str, list[str]]:
     """Build crisp welcome.json scenes across HD, Standard, and Compact tiers for Dark & Light."""
-    with Image.open(DESKTOP_STATES / "idle.png") as raw_idle:
-        idle = raw_idle.convert("RGBA").crop((8, 2, 152, 218))
-    mascot_img = idle.resize((26, 20), Image.Resampling.LANCZOS)
-    mascot_rgb = ImageEnhance.Contrast(mascot_img.convert("RGB")).enhance(1.12).filter(
-        ImageFilter.UnsharpMask(radius=0.60, percent=120, threshold=2)
-    )
-    mascot_sharp = mascot_rgb.convert("RGBA")
-    mascot_sharp.putalpha(idle.getchannel("A").resize((26, 20), Image.Resampling.LANCZOS))
-
     return {
-        "mascot": terminal_cells(mascot_sharp),
+        "mascot": terminal_cells(apsara_head(28)),
         "angkor_hd": terminal_cells(_angkor_scene("dark", 76, 15)),
         "angkor": terminal_cells(_angkor_scene("dark", 68, 12)),
         "angkor_compact": terminal_cells(_angkor_scene("dark", 56, 11)),

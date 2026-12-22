@@ -70,10 +70,11 @@ def test_streamed_answer_is_buffered_then_rendered_as_markdown(capsys):
     assert "**" not in output
 
 
-def test_tui_uses_the_same_filled_markdown_card():
+def test_tui_answer_sits_on_the_canvas_under_a_turn_header():
     ui = TuiConsoleUI(use_color=False, typing_delay=0)
     ui.app = _FakeApplication()
     ui.sidebar_visible = False
+    ui.begin_turn()
 
     ui.stream_text_start()
     ui.stream_text_chunk("### TUI Ready\n\n- shared renderer")
@@ -81,40 +82,40 @@ def test_tui_uses_the_same_filled_markdown_card():
 
     lines = ui.rendered_lines()
     output = "\n".join(lines)
-    assert "apsara" in output
-    assert "▌" in output
+    assert "◆ Apsara" in output
+    assert "▌" not in output
     assert "TUI Ready" in output
     assert "• shared renderer" in output
     assert ui.content_width() == 80
-    assert max(len(line) for line in lines) == 77
+    assert max(len(line) for line in lines) <= 77
 
     ui.app.output.columns = 120
     resized_lines = ui.rendered_lines()
     assert ui.content_width() == 120
-    assert max(len(line) for line in resized_lines) == 117
+    assert max(len(line) for line in resized_lines) <= 117
 
 
-def test_responsive_markdown_card_is_cached_until_width_changes(monkeypatch):
+def test_responsive_answer_is_cached_until_width_changes(monkeypatch):
     ui = TuiConsoleUI(use_color=False, typing_delay=0)
     ui.app = _FakeApplication(columns=80)
     ui.sidebar_visible = False
     calls = []
-    original = ui._markdown_card_lines
+    original = ui.markdown_lines
 
-    def counted(*args, **kwargs):
-        calls.append(kwargs["width"])
-        return original(*args, **kwargs)
+    def counted(text, width):
+        calls.append(width)
+        return original(text, width)
 
-    monkeypatch.setattr(ui, "_markdown_card_lines", counted)
+    monkeypatch.setattr(ui, "markdown_lines", counted)
     ui.render_markdown_panel("### Cached")
 
     ui.rendered_lines()
     ui.rendered_lines()
-    assert calls == [77]
+    assert calls == [73]
 
     ui.app.output.columns = 120
     ui.rendered_lines()
-    assert calls == [77, 117]
+    assert calls == [73, 113]
 
 
 def test_tui_user_turn_uses_the_filled_question_card():
@@ -126,9 +127,50 @@ def test_tui_user_turn_uses_the_filled_question_card():
     output = "\n".join(ui.rendered_lines())
     assert "▌" in output
     assert "Explain this code" in output
-    assert "you" in output
+    assert "you" not in output
     assert ui.content_width() == 80
     assert max(len(line) for line in ui.rendered_lines()) <= 77
+
+
+def test_tool_calls_group_live_and_turn_text_before_them_becomes_narration():
+    ui = TuiConsoleUI(use_color=False, typing_delay=0)
+    ui.app = _FakeApplication(columns=100)
+    ui.sidebar_visible = False
+    ui.begin_turn()
+
+    ui.assistant("I'll read `calc.py` first.")
+    ui.on_agent_event({"type": "tool_call", "name": "read_file", "arguments": {"path": "calc.py"}})
+    ui.on_agent_event({"type": "tool_call", "name": "verify_project", "arguments": {"phase": "baseline"}})
+    running = "\n".join(ui.rendered_lines())
+    assert "Running verify_project" in running
+    assert "│ I'll read calc.py first." in running
+
+    ui.tool_result_activity("read_file", True, "2 lines read")
+    ui.tool_result_activity("verify_project", False, "Error: no checks")
+    ui.assistant("Done.")
+    ui.last_run_state = "completed_verified"
+    ui.verification_reason = "pytest passed"
+    ui.finish_turn(model_label="Big Pickle")
+
+    output = "\n".join(ui.rendered_lines())
+    assert output.count("◆ Apsara") == 1
+    assert "Used 2 tools · 1 failed" in output
+    assert "✓ read_file" in output and "calc.py" in output and "2 lines read" in output
+    assert "■ verify_project" in output and "Error: no checks" in output
+    assert "✓ Verified" in output and "2 tools · Big Pickle" in output
+    assert "pytest passed" in output
+    assert "Done." in output
+
+
+def test_turn_footer_reports_failure_and_decline():
+    for outcome, label in (("error", "■ Turn failed"), ("blocked", "■ Action declined")):
+        ui = TuiConsoleUI(use_color=False, typing_delay=0)
+        ui.app = _FakeApplication()
+        ui.sidebar_visible = False
+        ui.begin_turn()
+        ui.set_turn_outcome(outcome)
+        ui.finish_turn()
+        assert label in "\n".join(ui.rendered_lines())
 
 
 def test_tui_cards_fit_a_narrow_terminal():
@@ -346,12 +388,12 @@ def test_inline_approval_card_renders_diff_and_shortcuts():
     body = fragment_list_to_text(to_formatted_text(_approval_text(ui, approval)))
     footer = fragment_list_to_text(to_formatted_text(_approval_footer(ui, approval)))
 
-    assert "Permission required" in body
+    assert "Allow Apsara to edit file?" in body
     assert "Edit src/app.py" in body
     assert "-old" in body and "+new" in body
-    assert "enter  allow once" in footer
-    assert "n/esc  deny" in footer
-    assert "a  always allow" in footer
+    assert "Allow once  ↵" in footer
+    assert "Deny  esc" in footer
+    assert "Allow for this chat  a" in footer
     assert "v full diff" in footer
 
 
@@ -368,8 +410,8 @@ def test_command_approval_card_does_not_offer_always_allow():
 
     footer = fragment_list_to_text(to_formatted_text(_approval_footer(ui, approval)))
 
-    assert "allow once" in footer
-    assert "always allow" not in footer
+    assert "Allow once" in footer
+    assert "Allow for this chat" not in footer
 
 
 def test_narrow_approval_footer_keeps_allow_and_deny_visible():
@@ -437,7 +479,7 @@ def test_restored_history_shows_conversation_but_hides_tool_internals():
 
     output = "\n".join(ui.rendered_lines())
     assert "Resumed 1 prior turn" in output
-    assert "▌" in output and "Fix the bug" in output and "you" in output
+    assert "▌" in output and "Fix the bug" in output and "◆ Apsara" in output
     assert "Fixed" in output and "The bug is resolved." in output
     assert "I will inspect it" not in output
     assert "secret tool output" not in output
@@ -457,3 +499,91 @@ def test_expired_promotion_usage_is_not_reported_as_free(monkeypatch):
     assert ui.session_cost_label() == "provider billed"
     assert ui._session_total_tokens == 150
 
+
+
+def test_turn_footer_lists_changed_files_and_the_undo_checkpoint():
+    ui = TuiConsoleUI(use_color=False, typing_delay=0)
+    ui.app = _FakeApplication()
+    ui.sidebar_visible = False
+    ui.begin_turn()
+    ui.last_run_state = "completed_unverified"
+    ui.verification_reason = "No usable verifier was available"
+    ui.report_turn_changes("abc123", [
+        {"action": "modified", "path": "calc.py"},
+        {"action": "created", "path": "test_calc.py"},
+    ])
+    ui.finish_turn()
+
+    output = "\n".join(ui.rendered_lines())
+    assert "● Changes applied · not verified" in output
+    assert "No usable verifier was available" in output
+    assert "~ calc.py" in output and "+ test_calc.py" in output
+    assert "/undo-turn abc123" in output
+
+
+def test_error_card_lists_next_steps_as_command_rows(capsys):
+    from apsara_cli.shared.events import print_event
+
+    ui = ConsoleUI(use_color=False)
+    print_event({"type": "error", "message": "litellm.RateLimitError: GroqException - 429 Too Many Requests"}, ui)
+    output = capsys.readouterr().out
+    lines = [line for line in output.splitlines() if line.strip()]
+    assert "Tip" not in output and "✗" not in output
+    assert not any(ch in output for ch in "▎│|")
+    assert any("Wait a moment" in line for line in lines)
+    assert any("→ /models" in line and "Switch to another model" in line for line in lines)
+
+
+def test_tui_error_card_is_a_solid_tinted_block_that_reflows():
+    ui = TuiConsoleUI(use_color=True)
+    ui.app = SimpleNamespace(invalidate=lambda: None)
+    ui.error_panel("Your API key has expired", "Create a new key.", "", [("/key set opencode", "Paste a new key"), ("/models", "Switch to another model")])
+    card = [line for line in ui.rendered_lines() if line]
+    plain = [Text.from_ansi(line).plain for line in card]
+    assert plain[0].startswith("  ▌") and all(row.startswith("  ▌") for row in plain)
+    assert len({Text.from_ansi(line).cell_len for line in card}) == 1  # every row padded to the same width
+    assert any("Your API key has expired" in row for row in plain)
+    assert any("→ /key set opencode" in row and "Paste a new key" in row for row in plain)
+    assert "✗" not in "".join(plain) and "Tip" not in "".join(plain)
+
+
+def _sidebar_plain(ui: TuiConsoleUI, model: str = "opencode/big-pickle") -> str:
+    from apsara_cli.cli.tui import _sidebar_text
+
+    text = _sidebar_text(ui, SimpleNamespace(), model, "s", [], "now")
+    return fragment_list_to_text(to_formatted_text(text))
+
+
+def test_sidebar_shows_only_live_sections_and_points_to_commands():
+    ui = TuiConsoleUI(use_color=False)
+    plain = _sidebar_plain(ui)
+    for section in ("CONTEXT", "CHANGES"):
+        assert section in plain
+    for gone in ("THIS TURN", "MODEL ", "SESSION", "WORKSPACE", "KEYS", "in/out", "cost"):
+        assert gone not in plain
+    assert "No files changed yet" in plain
+    assert "/status" in plain and "/model" in plain and "/session" in plain
+
+
+def test_sidebar_lists_files_changed_this_session():
+    ui = TuiConsoleUI(use_color=False)
+    ui.note_session_changes([{"path": "calc.py", "action": "modified"}, {"path": "test_calc.py", "action": "created"}])
+    ui.note_session_changes([{"path": "test_calc.py", "action": "modified"}, {"path": "old.py", "action": "deleted"}])
+    plain = _sidebar_plain(ui)
+    assert "~ calc.py" in plain and "+ test_calc.py" in plain and "- old.py" in plain
+    assert "/diff to review" in plain
+    ui.note_session_changes([{"path": "test_calc.py", "action": "deleted"}])
+    assert "test_calc.py" not in _sidebar_plain(ui)
+
+
+def test_sidebar_raises_attention_only_when_needed():
+    ui = TuiConsoleUI(use_color=False)
+    assert "ATTENTION" not in _sidebar_plain(ui)
+    ui._run_budget = {
+        "steps_used": 22, "step_limit": 25, "tool_calls_used": 1, "tool_call_limit": 50,
+        "reported_usage": 0, "estimated_usage": 0, "usage_limit": 100_000, "phase": "implement",
+    }
+    ui.mascot.begin_turn()
+    plain = _sidebar_plain(ui)
+    assert "ATTENTION" in plain and "88% of steps used" in plain and "/details" in plain
+    assert "PLAN" in plain and "✓ Explore" in plain and "● Implement" in plain and "○ Verify" in plain
