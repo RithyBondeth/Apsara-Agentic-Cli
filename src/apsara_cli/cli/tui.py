@@ -1886,11 +1886,13 @@ async def tui_loop(args: object, config: object) -> int:
         p = ui.palette
         room = max(8, ui.content_width() - 8)
         if queued:
+            follow["note_below"] = 0
             more = f" (+{len(queued) - 1} more)" if len(queued) > 1 else ""
             task = _clip(" ".join(queued[0].split()), max(8, room - 12 - len(more)))
             return ANSI(f"{ui.style('Up next', '1', fg_ansi(p.accent))}  {ui.style(task + more, fg_ansi(p.ink_muted))}")
         info = chat_window.render_info
-        below = 0 if follow["on"] or info is None else _chat_max_scroll() - chat_window.vertical_scroll
+        below = 0 if follow["on"] or info is None else max(0, _chat_max_scroll() - chat_window.vertical_scroll)
+        follow["note_below"] = below
         if below > 0:
             arrow = "" if ascii_required() else "↓ "
             lines = "line" if below == 1 else "lines"
@@ -2240,7 +2242,7 @@ async def tui_loop(args: object, config: object) -> int:
 
     # ── Chat-pane scrolling ──────────────────────────────────────────────
 
-    follow: dict[str, Any] = {"on": True, "last_set": 0, "pin": None}
+    follow: dict[str, Any] = {"on": True, "last_set": 0, "pin": None, "note_below": 0}
 
     def _show_panel(panel: Optional[_CommandPanel]) -> None:
         """Start a long panel at its title instead of its last lines."""
@@ -2286,9 +2288,14 @@ async def tui_loop(args: object, config: object) -> int:
                 sidebar_window.vertical_scroll = sidebar_max
                 app_.invalidate()
 
-        if state["welcome"] or picker["active"] or palette_modal["active"] or not follow["on"]:
+        if state["welcome"] or picker["active"] or palette_modal["active"]:
             return
         max_scroll = _chat_max_scroll()
+        if not follow["on"]:
+            below = 0 if chat_window.render_info is None else max(0, max_scroll - chat_window.vertical_scroll)
+            if not queued and ui.terminal_rows() >= 18 and below != follow["note_below"]:
+                app_.invalidate()
+            return
         follow["last_set"] = max_scroll
         if chat_window.vertical_scroll != max_scroll:
             chat_window.vertical_scroll = max_scroll
