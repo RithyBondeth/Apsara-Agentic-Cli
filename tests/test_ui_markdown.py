@@ -1,5 +1,6 @@
 from types import SimpleNamespace
 
+import pytest
 from prompt_toolkit.formatted_text import fragment_list_to_text, to_formatted_text
 from rich.text import Text
 
@@ -13,6 +14,11 @@ from apsara_cli.cli.tui import (
     _model_needs_key,
 )
 from apsara_cli.shared.ui import ConsoleUI, PANEL_BACKGROUND_ANSI, describe_action
+
+
+@pytest.fixture(autouse=True)
+def _unicode_terminal(monkeypatch):
+    monkeypatch.setenv("TERM", "xterm-256color")
 
 
 class _FakeApplication:
