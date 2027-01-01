@@ -6,6 +6,24 @@ Matching schemas are activated for the rest of the turn. Discovery does not
 enable disabled shell tools or bypass existing approvals and read-only rules.
 The full catalog remains visible with `/tools`.
 
+## Project instructions
+
+Every turn starts with the rules found at the workspace root, in this order:
+
+1. `AGENTS.md`
+2. `CLAUDE.md`
+3. `.apsara/instructions.md`
+
+Where they conflict, a later file wins, and your request wins over all of them.
+They cannot grant permissions or skip approvals. A `CLAUDE.md` that repeats
+`AGENTS.md`, or only points to it with `@AGENTS.md`, is not sent twice. Other
+`@file` imports are not expanded, and files in subfolders are not loaded.
+
+`AGENTS.md` and `CLAUDE.md` share 12,000 characters, or less on models with a
+small context window. Longer files are cut, and the model is told to read the
+rest. Links that lead outside the workspace are ignored. `/status` and
+`apsara doctor` show which files are in use.
+
 ## Skills
 
 Use `/skills` to list available workflows, or `/skills debug` to preview one

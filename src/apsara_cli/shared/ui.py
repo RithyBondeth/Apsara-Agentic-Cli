@@ -1033,17 +1033,48 @@ class ConsoleUI:
         for line in self.error_card_lines(title, detail, error_rows(tip, actions), self.content_width() - 3):
             self.print_line(line)
 
-    def error_card_lines(self, title: str, detail: str, rows: list[tuple[str, str]], width: int) -> list[str]:
-        """The error card at ``width`` columns, drawn like the user's message bubble.
-
-        A solid coral bar and a faintly tinted panel; nothing thin or dashed,
-        so it reads as one block in every terminal.
-        """
+    def error_body_lines(
+        self,
+        title: str,
+        detail: str,
+        rows: list[tuple[str, str]],
+        inner_w: int,
+        tint: str = "",
+    ) -> list[str]:
+        """An error's text and next steps, wrapped to ``inner_w`` with no frame."""
         import textwrap as _tw
+
+        p = self.palette
+
+        def text(value: str, *codes: str) -> str:
+            return self.style(value, *codes, *([tint] if tint else []))
+
+        lines = [text(chunk, "1", fg_ansi(p.danger)) for chunk in _tw.wrap(title, width=inner_w) or [""]]
+        detail_lines: list[str] = []
+        for raw in (detail or "").splitlines():
+            detail_lines.extend(_tw.wrap(raw, width=inner_w) or [""])
+        lines.extend(text(chunk, fg_ansi(p.ink_secondary)) for chunk in detail_lines[:6])
+        if rows:
+            lines.append("")
+            cmd_w = min(28, max((len(cmd) for cmd, _ in rows), default=0))
+            arrow = "->" if ascii_required() else "→"
+            for cmd, advice in rows:
+                if cmd:
+                    room = max(8, inner_w - cmd_w - len(arrow) - 3)
+                    wrapped = _tw.wrap(advice, width=room) or [""]
+                    lead = text(arrow + " ", fg_ansi(p.ink_faint)) + text(cmd.ljust(cmd_w), "1", fg_ansi(p.accent)) + text("  ")
+                    lines.append(lead + text(wrapped[0], fg_ansi(p.ink_muted)))
+                    for more in wrapped[1:]:
+                        lines.append(text(" " * (len(arrow) + 1 + cmd_w + 2) + more, fg_ansi(p.ink_muted)))
+                else:
+                    lines.extend(text(chunk, fg_ansi(p.ink_muted)) for chunk in _tw.wrap(advice, width=inner_w) or [""])
+        return lines
+
+    def error_card_lines(self, title: str, detail: str, rows: list[tuple[str, str]], width: int) -> list[str]:
+        """The classic-mode error card: a solid coral bar and a tinted panel."""
         from rich.text import Text
 
         p = self.palette
-        plain = ascii_required()
         card_w = max(20, width - 2)
         inner_w = max(12, card_w - 1 - 6)  # bar, then three columns of padding each side
         tint = bg_ansi(blend_hex(p.danger, p.canvas, 0.09))
@@ -1055,34 +1086,8 @@ class ConsoleUI:
                 return f"  {bar}   {Text.from_ansi(styled).plain}"
             return f"  {bar}\033[{tint}m   \033[0m{styled}\033[{tint}m{pad}   \033[0m"
 
-        def text(value: str, *codes: str) -> str:
-            return self.style(value, *codes, tint) if self.use_color else value
-
-        lines = [row()]
-        for chunk in _tw.wrap(title, width=inner_w) or [""]:
-            lines.append(row(text(chunk, "1", fg_ansi(p.danger))))
-        detail_lines: list[str] = []
-        for raw in (detail or "").splitlines():
-            detail_lines.extend(_tw.wrap(raw, width=inner_w) or [""])
-        for chunk in detail_lines[:6]:
-            lines.append(row(text(chunk, fg_ansi(p.ink_secondary))))
-        if rows:
-            lines.append(row())
-            cmd_w = min(28, max((len(cmd) for cmd, _ in rows), default=0))
-            arrow = "->" if plain else "→"
-            for cmd, advice in rows:
-                if cmd:
-                    room = max(8, inner_w - cmd_w - len(arrow) - 3)
-                    wrapped = _tw.wrap(advice, width=room) or [""]
-                    lead = text(arrow + " ", fg_ansi(p.ink_faint)) + text(cmd.ljust(cmd_w), "1", fg_ansi(p.accent)) + text("  ")
-                    lines.append(row(lead + text(wrapped[0], fg_ansi(p.ink_muted))))
-                    for more in wrapped[1:]:
-                        lines.append(row(text(" " * (len(arrow) + 1 + cmd_w + 2) + more, fg_ansi(p.ink_muted))))
-                else:
-                    for chunk in _tw.wrap(advice, width=inner_w) or [""]:
-                        lines.append(row(text(chunk, fg_ansi(p.ink_muted))))
-        lines.append(row())
-        return lines
+        body = self.error_body_lines(title, detail, rows, inner_w, tint)
+        return [row(), *(row(line) for line in body), row()]
 
     def blocked(self, text: str) -> None:
         self.print_line()

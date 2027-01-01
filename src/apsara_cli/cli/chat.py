@@ -4,6 +4,7 @@ from getpass import getpass
 from io import StringIO
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Optional, TYPE_CHECKING
@@ -901,14 +902,14 @@ def handle_chat_command(
         for tool in tools:
             fn = tool.get("function", {})
             name = fn.get("name", "unknown")
-            desc = fn.get("description", "")
+            # The first sentence says what it does; the rest is written for the model.
+            desc = re.split(r"(?<=[.!?])\s+(?=[A-Z])", " ".join(str(fn.get("description", "")).split()), maxsplit=1)[0]
             ui.print_line(
                 f"  {ui.style('•', fg_ansi(p.thinking))} "
                 f"{ui.style(name, '1', fg_ansi(p.ink))}"
             )
             if desc:
-                short_desc = desc[:86] + "…" if len(desc) > 86 else desc
-                ui.print_line(f"    {ui.dim(short_desc)}")
+                ui.print_line(f"    {ui.dim(desc)}")
         ui.print_line()
         return True, current_model
 
@@ -1113,9 +1114,17 @@ def handle_chat_command(
         from apsara_cli.engine.executor import SYSTEM_PROMPT
         from apsara_cli.engine.llm import estimate_request_tokens
 
-        base = [{"role": "system", "content": SYSTEM_PROMPT}]
-        tokens = estimate_request_tokens(base + history, model=current_model)
+        from apsara_cli.engine.instructions import (
+            MAX_SHARED_CHARS,
+            instructions_label,
+            instructions_prompt,
+            load_instructions,
+        )
+
         budget = input_token_budget(current_model)
+        project_rules = load_instructions(options.workspace_root, max_chars=min(MAX_SHARED_CHARS, budget))
+        base = [{"role": "system", "content": SYSTEM_PROMPT + instructions_prompt(project_rules)}]
+        tokens = estimate_request_tokens(base + history, model=current_model)
         window = model_context_window(current_model)
         pct = int(tokens / budget * 100)
         turns = sum(1 for m in history if m.get("role") == "user")
@@ -1158,6 +1167,10 @@ def handle_chat_command(
             f"{ui.style('bash on' if options.allow_bash else 'bash off', fg_ansi(p.ink_secondary))}"
             f"{ui.dim(' · ')}"
             f"{ui.style('auto-approve' if options.auto_approve else 'asks before changes', fg_ansi(p.warning if options.auto_approve else p.ink_secondary))}"
+        )
+        ui.print_line(
+            f"  {ui.dim('  rules    ')} "
+            f"{ui.style(instructions_label(project_rules) or 'none found', fg_ansi(p.ink_secondary))}"
         )
         ui.print_line(f"  {ui.dim('  theme    ')} {ui.style(f'{p.name} ({p.mode})', fg_ansi(p.accent))}")
         ui.print_line(f"  {ui.dim('  session  ')} {ui.style(session_label, fg_ansi(p.ink))}")

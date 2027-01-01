@@ -9,6 +9,7 @@ identity across both Khmer Dusk (dark) and Angkor Sandstone (light) themes.
 from __future__ import annotations
 
 import math
+import re
 import subprocess
 import time
 from dataclasses import dataclass
@@ -346,52 +347,37 @@ def build_tui_style(p: ApsaraPalette):
     """Build the full-screen prompt_toolkit Style matching Desktop ApsaraTokens."""
     from prompt_toolkit.styles import Style
 
-    gold_tint = blend_hex(p.accent, p.card, 0.14 if p.mode == "dark" else 0.12)
-    azure_tint = blend_hex(p.thinking, p.card, 0.14 if p.mode == "dark" else 0.12)
-    sep_fill = blend_hex(p.border, p.canvas, 0.40)
     return Style.from_dict({
         "surface": f"bg:{p.canvas} fg:{p.ink}",
-        "accent": f"fg:{p.accent} bg:{p.bg000}",
-        "accent-azure": f"fg:{p.thinking} bg:{p.bg000}",
-        "sep": f"bg:{sep_fill} fg:{sep_fill}",
-        "sep-sidebar": f"fg:{p.border} bg:{p.sidebar}",
-        "inputborder": f"fg:{p.border_strong} bg:{p.canvas}",
-        "inputborder-focus": f"fg:{p.border_focus} bg:{p.canvas}",
-        "inputborder-busy": f"fg:{p.thinking} bg:{p.canvas}",
-        "composer": f"bg:{p.bg000} fg:{p.ink}",
-        "composeraccent": f"fg:{p.accent} bg:{p.accent}",
-        "composeraccent-busy": f"fg:{p.thinking} bg:{p.thinking}",
-        "composer-meta": f"bg:{p.bg000} fg:{p.ink_muted}",
-        "placeholder": f"fg:{p.ink_faint} bg:{p.bg000}",
+        "composer": f"bg:{p.card} fg:{p.ink}",
+        "placeholder": f"fg:{p.ink_faint} bg:{p.card}",
         "auto-suggestion": f"fg:{p.ink_faint}",
-        "sidebar": f"bg:{p.sidebar} fg:{p.ink_secondary}",
-        "topbar": f"bg:{p.canvas} fg:{p.ink_secondary}",
-        "statusbar": f"bg:{p.sidebar} fg:{p.ink_muted}",
-        "statusbar-rule": f"bg:{p.sidebar} fg:{p.border}",
-        "overlay": f"bg:{p.overlay}",
+        # A panel's left bar carries state: ready, busy, needs you, or simply a container.
+        "box": f"fg:{p.border_strong} bg:{p.canvas}",
+        "bar": f"bg:{p.card}",
+        "head": f"bg:{panel_head(p, p.border_strong)}",
+        "box-ready": f"fg:{p.accent} bg:{p.canvas}",
+        "bar-ready": f"bg:{p.accent}",
+        "head-ready": f"bg:{panel_head(p, p.accent)}",
+        "box-busy": f"fg:{p.thinking} bg:{p.canvas}",
+        "bar-busy": f"bg:{p.thinking}",
+        "head-busy": f"bg:{panel_head(p, p.thinking)}",
+        "box-attention": f"fg:{p.warning} bg:{p.canvas}",
+        "bar-attention": f"bg:{p.warning}",
+        "head-attention": f"bg:{panel_head(p, p.warning)}",
+        "sidebar": f"bg:{p.canvas} fg:{p.ink_secondary}",
+        "statusbar": f"bg:{p.canvas} fg:{p.ink_muted}",
+        "overlay": f"bg:{p.canvas}",
         "approval": f"bg:{p.card} fg:{p.ink}",
-        "approvalaccent": f"fg:{p.accent} bg:{p.accent}",
-        "approval.border": f"fg:{p.border_focus} bg:{p.card}",
-        "approval.label": f"fg:{p.accent} bg:{p.card} bold",
         "picker": f"bg:{p.card} fg:{p.ink}",
-        "picker.border": f"fg:{p.border_strong} bg:{p.card}",
-        "picker.label": f"fg:{p.accent} bg:{p.card} bold",
         "palette": f"bg:{p.card} fg:{p.ink}",
-        "palette.border": f"fg:{p.border_strong} bg:{p.card}",
-        "palette.label": f"fg:{p.accent} bg:{p.card} bold",
-        "modal-accent": f"bg:{p.accent} fg:{p.accent}",
-        "modal-header": f"bg:{p.card} fg:{p.accent} bold",
-        "modal-rule": f"bg:{p.card} fg:{p.border}",
-        "completion-menu": f"bg:{p.card} fg:{p.ink_secondary}",
-        "completion-menu.completion": f"bg:{p.card} fg:{p.ink_secondary}",
+        "completion-menu": f"bg:{panel_head(p, p.border_strong)} fg:{p.ink_secondary}",
+        "completion-menu.completion": f"bg:{panel_head(p, p.border_strong)} fg:{p.ink_secondary}",
         "completion-menu.completion.current": f"bg:{p.subtle} fg:{p.accent} bold",
-        "completion-menu.meta.completion": f"bg:{p.card} fg:{p.ink_faint}",
+        "completion-menu.meta.completion": f"bg:{panel_head(p, p.border_strong)} fg:{p.ink_muted}",
         "completion-menu.meta.completion.current": f"bg:{p.subtle} fg:{p.ink_muted}",
         "scrollbar.background": f"bg:{p.sidebar}",
         "scrollbar.button": f"bg:{p.border_strong}",
-        "badge-gold": f"bg:{p.accent} fg:{p.accent_ink} bold",
-        "badge-gold-soft": f"bg:{gold_tint} fg:{p.accent}",
-        "badge-azure-soft": f"bg:{azure_tint} fg:{p.thinking}",
     })
 
 
@@ -433,6 +419,241 @@ def pixel_divider(
     if not use_color:
         return "─" * width
     return sgr("─" * width, fg_ansi(palette.border), use_color=True)
+
+
+# ── Rounded boxes: the one container shape used across the TUI ────────────────
+
+_SGR = re.compile(r"\x1b\[[0-9;]*m")
+
+
+@dataclass(frozen=True)
+class BoxGlyphs:
+    top_left: str
+    top_right: str
+    bottom_left: str
+    bottom_right: str
+    horizontal: str
+    vertical: str
+
+
+_ROUNDED = BoxGlyphs("╭", "╮", "╰", "╯", "─", "│")
+_ASCII_BOX = BoxGlyphs("+", "+", "+", "+", "-", "|")
+
+
+def box_glyphs(ascii_only: bool = False) -> BoxGlyphs:
+    return _ASCII_BOX if ascii_only else _ROUNDED
+
+
+def cell_width(text: str) -> int:
+    """Terminal cells ``text`` occupies, ignoring colour codes.
+
+    Measured the way prompt_toolkit paints, so right borders line up even with
+    Khmer, CJK or emoji content.
+    """
+    from prompt_toolkit.utils import get_cwidth
+
+    return get_cwidth(_SGR.sub("", text))
+
+
+def clip_cells(text: str, width: int, ellipsis: str = "…") -> str:
+    """Cut styled text to ``width`` cells, keeping its colour codes intact."""
+    from prompt_toolkit.utils import get_cwidth
+
+    if cell_width(text) <= width:
+        return text
+    if width <= 0:
+        return ""
+    room = max(0, width - get_cwidth(ellipsis))
+    out: list[str] = []
+    used = pos = 0
+    styled = False
+    while pos < len(text):
+        code = _SGR.match(text, pos)
+        if code:
+            out.append(code.group())
+            styled = True
+            pos = code.end()
+            continue
+        step = get_cwidth(text[pos])
+        if used + step > room:
+            break
+        out.append(text[pos])
+        used += step
+        pos += 1
+    return "".join(out) + ellipsis + ("\x1b[0m" if styled else "")
+
+
+def wrap_cells(text: str, width: int) -> list[str]:
+    """Word-wrap plain text to ``width`` cells without ever dropping characters."""
+    from prompt_toolkit.utils import get_cwidth
+
+    width = max(1, width)
+    lines: list[str] = []
+    for raw in text.expandtabs(4).split("\n"):
+        line, used = "", 0
+        for token in re.findall(r"\s+|\S+", raw):
+            size = get_cwidth(token)
+            if used + size <= width:
+                line, used = line + token, used + size
+                continue
+            if token.isspace():
+                lines.append(line)
+                line, used = "", 0
+                continue
+            if line.strip():
+                lines.append(line.rstrip())
+                line, used = "", 0
+            for char in token:
+                step = get_cwidth(char)
+                if used + step > width and line:
+                    lines.append(line)
+                    line, used = "", 0
+                line, used = line + char, used + step
+        lines.append(line.rstrip())
+    return lines
+
+
+@lru_cache(maxsize=2048)
+def wrap_styled(text: str, width: int) -> tuple[str, ...]:
+    """Word-wrap one styled line to ``width`` cells.
+
+    Continuation rows line up under the text they continue: the last column of a
+    table row, or what follows a bullet. Colour carries over each break.
+    """
+    from prompt_toolkit.utils import get_cwidth
+
+    if cell_width(text) <= width:
+        return (text,)
+    plain = _SGR.sub("", text)
+    indent = len(plain) - len(plain.lstrip())
+    columns = [m.end() for m in re.finditer(r"(?<=\S) {2,}(?=\S)", plain)]
+    hang = get_cwidth(plain[: columns[-1]]) if columns else 0
+    # Too narrow for the last column: it drops to its own rows below.
+    drop_at = columns[-1] if hang > width * 0.6 else 0
+    if not hang or drop_at:
+        hang = indent + (2 if re.match(r"\s*[^\w\s/] \S", plain) or " — " in plain or drop_at else 0)
+    hang = min(hang, width // 2)
+
+    rows: list[str] = []
+    row, used, styles, seen = "", 0, "", 0
+    for token in re.findall(r"\x1b\[[0-9;]*m| +|[^ \x1b]+", text):
+        if token.startswith("\x1b"):
+            row += token
+            styles = "" if token in {"\x1b[0m", "\x1b[m"} else styles + token
+            continue
+        size = get_cwidth(token)
+        seen += len(token)
+        if drop_at and seen == drop_at:
+            rows.append(row + ("\x1b[0m" if styles else ""))
+            row, used = " " * hang + styles, hang
+            continue
+        if used + size > width and used > (hang if rows else 0):
+            rows.append(row + ("\x1b[0m" if styles else ""))
+            row, used = " " * hang + styles, hang
+            if token.isspace():
+                continue
+        for char in token if used + size > width else [token]:  # longer than a whole row
+            step = get_cwidth(char)
+            if used + step > width and used > hang:
+                rows.append(row + ("\x1b[0m" if styles else ""))
+                row, used = " " * hang + styles, hang
+            row += char
+            used += step
+    rows.append(row)
+    return tuple(rows)
+
+
+def panel_head(palette: ApsaraPalette, state_hex: str) -> str:
+    """Title-bar colour of a solid panel, tinted by its state."""
+    return blend_hex(state_hex, palette.card, 0.55 if state_hex == palette.border_strong else 0.22)
+
+
+# Cells a solid panel spends beside its text: the bar, two spaces, then three.
+PANEL_INSET = 6
+
+
+def _solid_panel(
+    body: list[str], width: int, palette: ApsaraPalette, state_hex: str, title: str, right: str, pad: bool
+) -> list[str]:
+    bar_hex = palette.card if state_hex == palette.border_strong else state_hex
+    inner = max(1, width - PANEL_INSET)
+
+    def row(left: str, tail: str, fill_hex: str, edge_hex: str) -> str:
+        fill = f"\x1b[{bg_ansi(fill_hex)}m"
+        left = clip_cells(left, inner - (cell_width(tail) + 2 if tail else 0))
+        text = left + " " * (inner - cell_width(left) - cell_width(tail)) + tail
+        # Styled pieces end in a full reset, which would also drop the fill.
+        text = text.replace("\x1b[0m", f"\x1b[0m{fill}")
+        return f"\x1b[{bg_ansi(edge_hex)}m {fill}  {text}   \x1b[0m"
+
+    if right and cell_width(title) + cell_width(right) + 2 > inner:
+        right = ""
+    if title:
+        head = panel_head(palette, state_hex)
+        lines = [row(title, right, head, head if bar_hex == palette.card else bar_hex)]
+        right = ""
+    else:
+        lines = []
+    for text in body:
+        # An untitled panel carries its note at the end of the first row.
+        tail = right if right and cell_width(text) + cell_width(right) + 2 <= inner else ""
+        lines.append(row(text, tail, palette.card, bar_hex))
+        right = ""
+    if pad and body:
+        blank = row("", "", palette.card, bar_hex)
+        lines.insert(1 if title else 0, blank)
+        lines.append(blank)
+    return lines
+
+
+def box_lines(
+    body: list[str],
+    width: int,
+    *,
+    border_hex: str,
+    title: str = "",
+    right: str = "",
+    use_color: bool = True,
+    ascii_only: bool = False,
+    palette: ApsaraPalette | None = None,
+    pad: bool = False,
+) -> list[str]:
+    """``body`` in a panel exactly ``width`` cells wide.
+
+    With a ``palette`` and colour the panel is a solid fill: no line characters,
+    which many terminals draw with gaps between rows. Without colour it falls
+    back to a line-drawn box. ``pad`` leaves a blank row above and below the
+    text of a solid panel. ``title`` and ``right`` are already-styled labels.
+    """
+    if palette is not None and use_color:
+        return _solid_panel(body, max(8, width), palette, border_hex, title, right, pad)
+    g = box_glyphs(ascii_only)
+    width = max(6, width)
+    inner = width - 4
+    ellipsis = "." if ascii_only else "…"
+
+    def edge(text: str) -> str:
+        return sgr(text, fg_ansi(border_hex), use_color=use_color)
+
+    room = width - 6  # corners, one dash and one space on each side of the title
+    if right and cell_width(title) + cell_width(right) + 4 > room:
+        right = ""
+    title = clip_cells(title, room, ellipsis)
+    top = edge(g.top_left + g.horizontal)
+    used = 2
+    if title:
+        top += f" {title} "
+        used += cell_width(title) + 2
+    tail = f" {right} " if right else ""
+    fill = width - used - cell_width(tail) - 2
+    top += edge(g.horizontal * fill) + tail + edge(g.horizontal + g.top_right)
+
+    lines = [top]
+    for row in body:
+        row = clip_cells(row, inner, ellipsis)
+        lines.append(f"{edge(g.vertical)} {row}{' ' * (inner - cell_width(row))} {edge(g.vertical)}")
+    lines.append(edge(g.bottom_left + g.horizontal * (width - 2) + g.bottom_right))
+    return lines
 
 
 def pixel_activity_wave(

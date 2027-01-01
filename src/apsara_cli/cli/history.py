@@ -64,7 +64,11 @@ def input_token_budget(model: str) -> int:
     if window:
         from apsara_cli.engine.model_capabilities import completion_limit
 
-        safe_ceiling = int(window * WINDOW_FRACTION) - completion_limit(model)
+        try:
+            output_reserve = completion_limit(model)
+        except Exception:
+            output_reserve = min(4096, max(1, window // 4))
+        safe_ceiling = int(window * WINDOW_FRACTION) - output_reserve
         safe_ceiling = min(safe_ceiling, MAX_INPUT_TOKEN_BUDGET)
         safe_ceiling = max(1, safe_ceiling)
     else:

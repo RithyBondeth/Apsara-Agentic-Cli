@@ -16,10 +16,10 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-import textwrap
 import threading
 import time
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -28,7 +28,7 @@ from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.data_structures import Point
 from prompt_toolkit.filters import Condition
-from prompt_toolkit.formatted_text import ANSI
+from prompt_toolkit.formatted_text import ANSI, fragment_list_width, to_formatted_text
 from prompt_toolkit.history import FileHistory
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.keys import Keys
@@ -39,12 +39,14 @@ from prompt_toolkit.layout.containers import (
     Float,
     FloatContainer,
     HSplit,
+    ScrollOffsets,
     VSplit,
     Window,
     WindowAlign,
 )
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.layout.dimension import Dimension
+from prompt_toolkit.layout.margins import ConditionalMargin, ScrollbarMargin
 from prompt_toolkit.layout.menus import CompletionsMenu
 from prompt_toolkit.layout.processors import (
     ConditionalProcessor,
@@ -53,13 +55,11 @@ from prompt_toolkit.layout.processors import (
     Transformation,
 )
 from prompt_toolkit.styles import DynamicStyle
-from prompt_toolkit.widgets import Frame
 
 from apsara_cli.engine.local_models import discover_ollama_models
 from apsara_cli.cli.banner import banner_taglines, brand_wordmark, welcome_art
 from apsara_cli.cli.chat import (
     build_mode_line,
-    build_model_rows,
     build_ui_theme,
     execute_instruction,
     handle_chat_command,
@@ -74,11 +74,15 @@ from apsara_cli.cli.session import (
     sanitize_session_name,
 )
 from apsara_cli.engine.models import (
+    MODEL_LEVELS,
+    MODEL_LEVEL_LABELS,
     format_context_window,
     is_key_available,
     lookup_model,
     model_availability,
+    model_lifecycle,
     model_price_label,
+    selectable_models,
 )
 from apsara_cli.shared import activity
 from apsara_cli.shared.mascot import ascii_required
@@ -86,13 +90,19 @@ from apsara_cli.shared.theme import (
     GitStatusCache,
     bg_ansi,
     blend_hex,
+    PANEL_INSET,
+    box_glyphs,
+    box_lines,
     build_tui_style,
+    cell_width,
+    clip_cells,
     fg_ansi,
-    keycap,
-    pixel_divider,
+    panel_head,
     pixel_led,
     time_of_day_greeting,
     topography_region_fragments,
+    wrap_cells,
+    wrap_styled,
 )
 from apsara_cli.shared.ui import (
     ConsoleUI,
@@ -119,11 +129,12 @@ _QUICK_STARTERS: tuple[tuple[str, str, str], ...] = (
 )
 
 
+_WELCOME_DETAILS = 4  # rows of workspace details beside the quick starters
 def _welcome_panel_width(columns: int) -> int:
     """Keep the centered composer inside even very narrow terminals."""
     columns = max(1, columns)
     margin = min(16, max(4, columns // 5), max(columns - 1, 0))
-    return max(1, min(84, columns - margin))
+    return max(1, min(104, columns - margin))
 
 
 def _model_needs_key(model: str) -> bool:
@@ -180,7 +191,7 @@ class TurnController:
 
 
 class _ErrorCard:
-    """An error shown as a solid tinted card, re-laid out on resize or theme change."""
+    """An error shown in a red box, re-laid out on resize or theme change."""
 
     __slots__ = ("title", "detail", "rows", "rendered_key", "rendered_lines")
 
@@ -247,13 +258,63 @@ class _ToolEntry:
 
 
 class _ToolGroup:
-    """Consecutive tool calls in one turn, shown like Desktop's "Used N tools" card."""
+    """Consecutive tool calls in one turn, shown in one "Used N tools" box."""
 
     def __init__(self) -> None:
         self.entries: list[_ToolEntry] = []
 
     def running(self, name: str) -> Optional[_ToolEntry]:
         return next((e for e in self.entries if e.status == "running" and e.name == name), None)
+
+
+_BADGE_ROW = re.compile(r"^\s*([A-Z][A-Z &]*[A-Z])\s{2,}(\S.*)$")
+
+
+class _CommandPanel:
+    """A slash command and everything it printed, in one panel."""
+
+    __slots__ = ("command", "note", "lines", "timestamp")
+
+    def __init__(self, command: str, lines: list[str]) -> None:
+        self.command = command
+        self.timestamp = datetime.now().strftime("%I:%M").lstrip("0")
+        self.note = ""
+        rows = [row for line in lines for row in line.split("\n")]
+
+        def plain(row: str) -> str:
+            return _SGR_CODE.sub("", row)
+
+        while rows and not plain(rows[0]).strip():
+            rows.pop(0)
+        while rows and not plain(rows[-1]).strip():
+            rows.pop()
+        # Many commands open with a "HELP  40 commands" badge: the title says that.
+        badge = _BADGE_ROW.match(plain(rows[0])) if rows else None
+        if badge and len(rows) > 1 and _SGR_CODE.search(rows[0]):
+            self.note = badge.group(2).strip()
+            rows.pop(0)
+            while rows and not plain(rows[0]).strip():
+                rows.pop(0)
+        indent = min((len(plain(r)) - len(plain(r).lstrip()) for r in rows if plain(r).strip()), default=0)
+        self.lines: list[str] = []
+        for row in rows:
+            if not plain(row).strip():
+                if self.lines and self.lines[-1]:
+                    self.lines.append("")
+                continue
+            # Drop the shared indent, which may sit after a colour code.
+            skip = indent
+            out = ""
+            for part in re.split(r"(\x1b\[[0-9;]*m)", row):
+                if skip and not part.startswith("\x1b"):
+                    cut = min(skip, len(part) - len(part.lstrip(" ")))
+                    skip -= cut
+                    part = part[cut:]
+                out += part
+            self.lines.append(out)
+
+
+_SGR_CODE = re.compile(r"\x1b\[[0-9;]*m")
 
 
 class _TurnHeader:
@@ -316,6 +377,8 @@ class TuiConsoleUI(ConsoleUI):
         self._turn_tool_count = 0
         # Files Apsara touched this session, path -> created|modified|deleted.
         self.session_changes: dict[str, str] = {}
+        # Set while the composer is asking for a key or a yes/no.
+        self.asking = ""
 
     def content_width(self, fallback: Optional[int] = None) -> int:
         """Use the full conversation pane, stopping at the sidebar."""
@@ -405,97 +468,111 @@ class TuiConsoleUI(ConsoleUI):
         self.lines.append(_ErrorCard(title, detail, error_rows(tip, actions)))
         self._invalidate()
 
+    def _box(self, body: list[str], width: int, *, border: str, title: str = "", right: str = "") -> list[str]:
+        """A transcript box, indented to line up with the composer."""
+        return [
+            f"  {line}"
+            for line in box_lines(
+                body, width - 2, border_hex=border, title=title, right=right,
+                use_color=self.use_color, ascii_only=ascii_required(), palette=self.palette, pad=True,
+            )
+        ]
+
     def _user_card_lines(self, card: "_ResponsiveCard", width: int) -> list[str]:
-        """Reflow a user prompt on Desktop's userBubble surface with @file / /cmd highlights."""
-        from rich.text import Text
-
+        """The user's prompt in a quiet box, with @file and /command highlights."""
         p = self.palette
-        bubble_bg = bg_ansi(p.user_bubble)
-        card_width = max(2, width - 2)
-        body_width = max(1, card_width - 1)
-        horizontal_padding = min(3, max(0, (body_width - 1) // 2))
-        inner_width = max(1, body_width - (horizontal_padding * 2))
-        bar = self.style("▌", fg_ansi(p.thinking), bg_ansi(p.thinking))
-        gutter = " " * horizontal_padding
+        inner = max(1, max(8, width - 2) - PANEL_INSET - 2)  # box edges, then the prompt mark
+        mark = self.style(">" if ascii_required() else "❯", "1", fg_ansi(p.accent))
+        body = []
+        for i, line in enumerate(wrap_cells(card.text, inner)):
+            styled = highlight_prompt_tokens(
+                line, p, use_color=self.use_color, base_fg=fg_ansi(p.ink), bg_code=bg_ansi(p.card),
+            )
+            body.append(f"{mark if i == 0 else ' '} {styled}")
+        return self._box(
+            body, width, border=p.border_strong, right=self.style(card.timestamp, fg_ansi(p.ink_faint)),
+        )
 
-        def card_line(raw_content: str = "", *, styled: Optional[str] = None, color: Optional[str] = None) -> str:
-            if styled is not None:
-                vis = Text.from_ansi(styled).cell_len
-                pad_right = " " * max(inner_width - vis, 0)
-                if self.use_color:
-                    body_styled = (
-                        f"\033[{bubble_bg}m{gutter}\033[0m"
-                        f"{styled}"
-                        f"\033[{bubble_bg}m{pad_right}{gutter}\033[0m"
-                    )
-                else:
-                    body_styled = f"{gutter}{Text.from_ansi(styled).plain}{pad_right}{gutter}"
-                return f"  {bar}{body_styled}"
-            clipped = raw_content[:inner_width]
-            padded = clipped.ljust(inner_width)
-            fg_code = color or fg_ansi(p.ink)
-            return f"  {bar}{self.style(gutter + padded + gutter, fg_code, bubble_bg)}"
+    def _command_panel_lines(self, panel: "_CommandPanel", width: int) -> list[str]:
+        p = self.palette
+        inner = max(1, max(8, width - 2) - PANEL_INSET)
+        body: list[str] = []
+        for line in panel.lines:
+            if panel.command.split()[0] == "/diff":
+                line = self._diff_line(line)
+            body.extend(wrap_styled(line, inner))
+        return self._box(
+            body, width, border=p.border_strong,
+            title=self.style(panel.command, "1", fg_ansi(p.accent)),
+            right=self.style(panel.note or panel.timestamp, fg_ansi(p.ink_muted)),
+        )
 
-        # Desktop's user bubble: the prompt alone, its time tucked into the
-        # first row's right edge when there is room.
-        stamp = card.timestamp
-        lines = [card_line()]
-        first = True
-        for raw in card.text.split("\n"):
-            wrapped = textwrap.wrap(
-                raw,
-                width=inner_width,
-                replace_whitespace=False,
-                drop_whitespace=True,
-            ) or [""]
-            for seg in wrapped:
-                clipped = seg[:inner_width]
-                highlighted = highlight_prompt_tokens(
-                    clipped,
-                    p,
-                    use_color=self.use_color,
-                    base_fg=fg_ansi(p.ink),
-                    bg_code=bubble_bg,
-                )
-                room = inner_width - len(clipped)
-                if first and room >= len(stamp) + 3:
-                    highlighted += self.style(" " * (room - len(stamp)), bubble_bg)
-                    highlighted += self.style(stamp, fg_ansi(p.ink_faint), bubble_bg)
-                first = False
-                lines.append(card_line(styled=highlighted))
-        lines.append(card_line())
-        return lines
+    def _diff_line(self, line: str) -> str:
+        p = self.palette
+        if line.startswith(("+++", "---", "diff ", "index ")):
+            return self.style(line, fg_ansi(p.ink_muted))
+        for mark, color in (("+", p.success), ("-", p.danger), ("@@", p.thinking)):
+            if line.startswith(mark):
+                return self.style(line, fg_ansi(color))
+        return line
+
+    def collapse_command(self, command: str, start: int) -> Optional["_CommandPanel"]:
+        """Gather what ``command`` printed since ``start`` into one panel."""
+        printed = self.lines[start:]
+        if not printed or any(not isinstance(item, str) for item in printed):
+            return None
+        panel = _CommandPanel(command, printed)
+        if not panel.lines:
+            return None
+        self.lines[start:] = [panel]
+        self._invalidate()
+        return panel
+
+    def print_notice(self, label: str, text: str, fg_code: str, bg_code: str, body_color: str) -> None:
+        """One unwrapped line: the transcript wraps it to fit, also after a resize."""
+        if self._passthrough or self.app is None:
+            super().print_notice(label, text, fg_code, bg_code, body_color)
+            return
+        color = bg_code.replace("48;", "38;", 1) if bg_code.startswith("48;") else bg_code
+        icon = self._NOTICE_ICONS.get(label.lower(), "•")
+        if ascii_required():
+            icon = {"✓": "+", "!": "!", "■": "#"}.get(icon, "*")
+        word = self._NOTICE_LABELS.get(label.lower())
+        lead = f"{self.style(word, '1', color)} " if word else ""
+        self.print_line(f"  {self.style(icon, '1', color)} {lead}{self.style(' '.join(text.split()), body_color)}")
+
+    def _error_box_lines(self, card: "_ErrorCard", width: int) -> list[str]:
+        p = self.palette
+        body = self.error_body_lines(card.title, card.detail, card.rows, max(12, width - 2 - PANEL_INSET))
+        return self._box(body, width, border=p.danger, title=self.style("Error", "1", fg_ansi(p.danger)))
 
     # ── Desktop-aligned assistant turn pieces ────────────────────────────
 
     def _answer_lines(self, text: str, width: int) -> list[str]:
         """An assistant answer sits on the canvas like Desktop's, no card."""
-        body_width = max(1, width - 4)
-        return [f"    {line}" for line in self.markdown_lines(text, body_width)]
+        body_width = max(1, width - 5)
+        return [f"     {line}" for line in self.markdown_lines(text, body_width)]
 
     def _narration_lines(self, text: str, width: int) -> list[str]:
         """Text sent alongside tool calls reads as quiet thinking, not an answer."""
         p = self.palette
-        rail = self.style("│", fg_ansi(p.border_strong))
-        body_width = max(1, width - 6)
         out: list[str] = []
-        for raw in text.strip().split("\n"):
-            for seg in textwrap.wrap(raw, width=body_width) or [""]:
-                styled = ""
-                last = 0
-                for match in _INLINE_CODE.finditer(seg):
-                    styled += self.style(seg[last:match.start()], fg_ansi(p.ink_muted))
-                    styled += self.style(match.group(1), fg_ansi(p.ink_secondary))
-                    last = match.end()
-                styled += self.style(seg[last:], fg_ansi(p.ink_muted))
-                out.append(f"    {rail} {styled}")
+        for seg in wrap_cells(text.strip(), max(1, width - 5)):
+            styled = ""
+            last = 0
+            for match in _INLINE_CODE.finditer(seg):
+                styled += self.style(seg[last:match.start()], fg_ansi(p.ink_muted))
+                styled += self.style(match.group(1), fg_ansi(p.ink_secondary))
+                last = match.end()
+            styled += self.style(seg[last:], fg_ansi(p.ink_muted))
+            out.append(f"     {styled}")
         return out
 
     def _turn_header_lines(self, header: _TurnHeader) -> list[str]:
         p = self.palette
         glyph = "*" if ascii_required() else "◆"
         return [
-            f"  {self.style(glyph, fg_ansi(p.accent))} "
+            f"  {self.style(glyph, fg_ansi(p.accent))}  "
             f"{self.style('Apsara', '1', fg_ansi(p.ink))}  "
             f"{self.style(header.timestamp, fg_ansi(p.ink_faint))}"
         ]
@@ -514,15 +591,18 @@ class TuiConsoleUI(ConsoleUI):
             verb = "Waiting on" if waiting else "Running"
             head = self.style(f"{verb} {running[-1].name}", fg_ansi(p.ink_secondary))
         else:
-            head_glyph = self.style("*" if plain else "▪", fg_ansi(p.danger if failed else p.success))
+            head_glyph = ""
             noun = "tool" if len(entries) == 1 else "tools"
             head = self.style(f"Used {len(entries)} {noun}", fg_ansi(p.ink_muted))
         if failed:
             head += self.style(" · ", fg_ansi(p.ink_faint)) + self.style(f"{failed} failed", fg_ansi(p.danger))
-        lines = [f"    {head_glyph} {head}"]
+        title = f"{head_glyph} {head}" if head_glyph else head
+        border = p.warning if waiting and running else p.border_strong
+        rows: list[str] = []
+        inner = max(8, width - 2) - PANEL_INSET
 
         name_w = min(18, max(len(e.name) for e in entries))
-        avail = max(8, width - 8 - name_w - 2)
+        avail = max(0, inner - 2 - name_w - 2)
         target_w = min(30, max((len(e.target) for e in entries), default=0))
         target_w = min(target_w, max(0, avail // 2))
         for entry in entries:
@@ -533,7 +613,7 @@ class TuiConsoleUI(ConsoleUI):
             else:
                 mark = self.style(self._spinner_frame or ("o" if plain else "○"), fg_ansi(p.warning if waiting else p.thinking))
             name = self.style(_clip(entry.name, name_w).ljust(name_w), fg_ansi(p.ink))
-            row = f"      {mark} {name}  "
+            row = f"{mark} {name}  "
             used = 0
             if target_w:
                 row += self.style(_clip(entry.target, target_w).ljust(target_w), fg_ansi(p.ink_secondary)) + "  "
@@ -545,8 +625,8 @@ class TuiConsoleUI(ConsoleUI):
             else:
                 color = p.danger if entry.status == "failed" else p.ink_faint
                 row += self.style(_clip(entry.summary, note_w), fg_ansi(color))
-            lines.append(row.rstrip())
-        return lines
+            rows.append(row)
+        return self._box(rows, width, border=border, title=title)
 
     def _turn_footer_lines(self, footer: _TurnFooter, width: int) -> list[str]:
         p = self.palette
@@ -565,32 +645,33 @@ class TuiConsoleUI(ConsoleUI):
             meta.append(footer.model_label)
         if footer.steps:
             meta.append("/details")
-        line = (
-            f"    {self.style(glyph, '1', fg_ansi(color))} "
-            f"{self.style(note, fg_ansi(color))}"
-            f"{self.style('  ' + ' · '.join(meta), fg_ansi(p.ink_faint))}"
-        )
-        lines = [line]
+        title = f"{self.style(glyph, '1', fg_ansi(color))} {self.style(note, '1', fg_ansi(color))}"
+        details = self.style(" · ".join(meta), fg_ansi(p.ink_muted))
+        lines: list[str] = []
         if footer.reason and footer.outcome in {"completed_verified", "completed_unverified"}:
-            lines.append(f"      {self.style(_clip(footer.reason, max(8, width - 8)), fg_ansi(p.ink_faint))}")
+            lines.append(self.style(_clip(footer.reason, max(8, width - 8)), fg_ansi(p.ink_muted)))
         if footer.changes:
             marks = {"created": ("+", p.success), "deleted": ("-", p.danger)}
             shown = footer.changes[:6]
             for change in shown:
                 action = str(change.get("action") or "modified")
-                mark, color = marks.get(action, ("~", p.warning))
-                path = _clip(str(change.get("path") or ""), max(8, width - 12))
-                lines.append(
-                    f"      {self.style(mark, fg_ansi(color))} {self.style(path, fg_ansi(p.ink_secondary))}"
-                )
+                mark, mark_color = marks.get(action, ("~", p.warning))
+                path = _clip(str(change.get("path") or ""), max(8, width - 14))
+                lines.append(f"{self.style(mark, '1', fg_ansi(mark_color))} {self.style(path, fg_ansi(p.ink))}")
             if len(footer.changes) > len(shown):
-                lines.append(f"        {self.style(f'+{len(footer.changes) - len(shown)} more · /diff', fg_ansi(p.ink_faint))}")
+                lines.append(f"  {self.style(f'+{len(footer.changes) - len(shown)} more · /diff', fg_ansi(p.ink_faint))}")
             if footer.checkpoint:
                 lines.append(
-                    f"      {self.style('/undo-turn ' + footer.checkpoint, fg_ansi(p.ink_muted))}"
+                    f"{self.style('/undo-turn ' + footer.checkpoint, fg_ansi(p.accent))}"
                     f"{self.style('  to roll these back', fg_ansi(p.ink_faint))}"
                 )
-        return lines
+        if not lines:
+            return [f"     {title}  {details}"]
+        # The details sit in the border when they fit, else as the first row.
+        if cell_width(title) + cell_width(details) + 4 > width - 10:
+            lines.insert(0, details)
+            details = ""
+        return self._box(lines, width, border=color, title=title, right=details)
 
     def rendered_lines(self) -> list[str]:
         """Expand responsive cards using the terminal's current width and theme."""
@@ -612,7 +693,7 @@ class TuiConsoleUI(ConsoleUI):
             elif isinstance(item, _ErrorCard):
                 key = (card_width, mode)
                 if item.rendered_key != key:
-                    item.rendered_lines = self.error_card_lines(item.title, item.detail, item.rows, card_width)
+                    item.rendered_lines = self._error_box_lines(item, card_width)
                     item.rendered_key = key
                 rendered.extend(item.rendered_lines)
             elif isinstance(item, _ToolGroup):
@@ -621,8 +702,11 @@ class TuiConsoleUI(ConsoleUI):
                 rendered.extend(self._turn_header_lines(item))
             elif isinstance(item, _TurnFooter):
                 rendered.extend(self._turn_footer_lines(item, card_width))
+            elif isinstance(item, _CommandPanel):
+                rendered.extend(self._command_panel_lines(item, card_width))
             else:
-                rendered.extend(str(item).split("\n"))
+                for line in str(item).split("\n"):
+                    rendered.extend(wrap_styled(line, card_width))
         return rendered
 
     def render_markdown_panel(self, text: str) -> None:
@@ -892,7 +976,99 @@ class _PlaceholderProcessor(Processor):
         return Transformation(ti.fragments)
 
 
-# ── Sidebar, top bar, approval & status bar rendering ─────────────────────────
+@lru_cache(maxsize=4)
+def _scene_fragments(lines: tuple[str, ...]) -> list[tuple[str, str]]:
+    """Parse a banner scene once; the welcome screen repaints several times a second."""
+    return list(to_formatted_text(ANSI("\n".join(lines))))
+
+
+def _modal_row(ui: ConsoleUI, text: str, width: int, selected: bool) -> str:
+    """One list row in a dialog; the selected one is a solid full-width bar."""
+    if not ui.use_color:
+        return f"{'>' if selected else ' '} {text}"
+    text = clip_cells(text, width - 2, "." if ascii_required() else "…")
+    if not selected:
+        return f"  {text}"
+    p = ui.palette
+    fill = f"\x1b[{bg_ansi(panel_head(p, p.border_strong))}m"
+    pad = " " * (width - 2 - cell_width(text))
+    text = text.replace("\x1b[0m", f"\x1b[0m{fill}")
+    return f"\x1b[{bg_ansi(p.accent)}m {fill} {text}{pad}\x1b[0m"
+
+
+def _framed(
+    content: Any,
+    title: Callable[[], ANSI] | None = None,
+    *,
+    style: str,
+    border: Callable[[], str],
+    plain: bool = False,
+    gap_below: bool = False,
+    pad_when: Any = None,
+    **size: Any,
+) -> HSplit:
+    """``content`` in the same panel the transcript uses: a title row, a left
+    bar in the state colour, and a closing row."""
+
+    def edge(part: str, **kwargs: Any) -> Window:
+        """A box line, or in a solid panel the bar (left) or plain fill."""
+        def look() -> str:
+            if not not plain:
+                return border()
+            if gap_below and part.startswith("bottom"):
+                return "class:surface"  # separates it from the panel underneath
+            neutral_title = part == "top_left" and title is not None and border() == "class:box"
+            if part in {"top_left", "bottom_left", "left"} and not neutral_title:
+                return border().replace("class:box", "class:bar")
+            if part.startswith("top") and title is not None:
+                return border().replace("class:box", "class:head")
+            return style
+
+        glyph = {"left": "vertical", "right": "vertical", "top": "horizontal", "bottom": "horizontal"}.get(part, part)
+        return Window(
+            char=lambda: " " if not plain else getattr(box_glyphs(ascii_required()), glyph), style=look, **kwargs
+        )
+
+    top: list[Any] = [edge("top_left", width=1, height=1)]
+    if plain or title is None:
+        top.append(edge("top", width=1, height=1))
+    if title is not None:
+        top.append(Window(
+            FormattedTextControl(title, focusable=False), height=1, dont_extend_width=True,
+            style=lambda: border().replace("class:box", "class:head") if not plain else style,
+        ))
+    top += [edge("top", height=1), edge("top_right", width=1, height=1)]
+    side = 1 if plain else 2
+
+    def blank_rows() -> list[Any]:
+        """A spare row of fill between the edge and the text, when there is room."""
+        if pad_when is None:
+            return []
+        return [ConditionalContainer(
+            VSplit([edge("left", width=1), Window(char=" ", style=style), edge("right", width=1)], height=1),
+            filter=pad_when,
+        )]
+
+    return HSplit([
+        VSplit(top, height=1),
+        *blank_rows(),
+        VSplit([
+            edge("left", width=1),
+            Window(width=side, char=" ", style=style),
+            content,
+            Window(width=side, char=" ", style=style),
+            edge("right", width=1),
+        ]),
+        *(blank_rows() if gap_below else []),
+        VSplit([
+            edge("bottom_left", width=1, height=1),
+            edge("bottom", height=1),
+            edge("bottom_right", width=1, height=1),
+        ], height=1),
+    ], style=style, **size)
+
+
+# ── Sidebar, approval & status line rendering ─────────────────────────
 
 
 def _mascot_state_color(ui: ConsoleUI) -> str:
@@ -929,18 +1105,30 @@ def _line_meter(ui: ConsoleUI, fraction: float, width: int) -> str:
     if fraction > 0 and filled == 0:
         filled = 1
     color = p.success if fraction < 0.7 else (p.warning if fraction < 0.9 else p.danger)
+    if ui.use_color:  # solid blocks of background colour, so no gaps
+        return ui.style(" " * filled, bg_ansi(color)) + ui.style(" " * (width - filled), bg_ansi(p.border_strong))
     glyph = "=" if ascii_required() else "━"
     track = "-" if ascii_required() else "━"
     return ui.style(glyph * filled, fg_ansi(color)) + ui.style(track * (width - filled), fg_ansi(p.border))
 
 
-def _sidebar_header(ui: ConsoleUI, title: str) -> str:
-    """Desktop's quiet section header: small label and a hairline to the edge."""
+def _sidebar_is_tall(ui: ConsoleUI) -> bool:
+    """Room for blank rows inside every sidebar panel, the plan included."""
+    return ui.terminal_rows() >= 40
+
+
+def _sidebar_box(ui: ConsoleUI, title: str, rows: list[str], border: Optional[str] = None) -> list[str]:
     p = ui.palette
-    label = title.upper()
-    rule_w = max(2, _SIDEBAR_CONTENT_WIDTH - len(label) - 4)
-    rule = ("-" if ascii_required() else "─") * rule_w
-    return f" {ui.style(label, '1', fg_ansi(p.ink_faint))} {ui.style(rule, fg_ansi(p.border))}"
+    return box_lines(
+        rows, _SIDEBAR_CONTENT_WIDTH, border_hex=border or p.border_strong,
+        title=ui.style(title, "1", fg_ansi(border or p.ink_muted)),
+        use_color=ui.use_color, ascii_only=ascii_required(), palette=p, pad=_sidebar_is_tall(ui),
+    ) + _panel_gap(ui)
+
+
+def _panel_gap(ui: ConsoleUI) -> list[str]:
+    """Solid panels need a blank row between them; line-drawn ones do not."""
+    return [""] if ui.use_color else []
 
 
 _EDIT_TOOL_WORDS = ("edit", "write", "replace", "create", "patch", "move", "delete")
@@ -955,6 +1143,9 @@ def _is_edit_tool(name: str) -> bool:
 def _sidebar_status(ui: TuiConsoleUI) -> list[str]:
     """One line for what Apsara is doing, and the running tool under it."""
     p = ui.palette
+    if ui.asking:
+        dot = "*" if ascii_required() else "●"
+        return [ui.style(f"{dot} {ui.asking}", "1", fg_ansi(p.warning))]
     state = ui.mascot.state
     color = _mascot_state_color(ui)
     led = pixel_led(color, use_color=ui.use_color, ascii_only=ascii_required())
@@ -963,11 +1154,11 @@ def _sidebar_status(ui: TuiConsoleUI) -> list[str]:
         started = getattr(ui, "_turn_started_at", None) or time.monotonic()
         secs = int(time.monotonic() - started)
         clock = f"{secs}s" if secs < 60 else f"{secs // 60}m {secs % 60:02d}s"
-        out = [f" {led} {ui.style(verb, '1', fg_ansi(color))}  {ui.style(clock, fg_ansi(p.ink_faint))}"]
+        out = [f"{led} {ui.style(verb, '1', fg_ansi(color))}  {ui.style(clock, fg_ansi(p.ink_faint))}"]
         if detail:
-            out.append(f"   {ui.style(_clip(detail, _SIDEBAR_CONTENT_WIDTH - 4), fg_ansi(p.ink_muted))}")
+            out.append(f"  {ui.style(_clip(detail, _SIDEBAR_CONTENT_WIDTH - PANEL_INSET - 2), fg_ansi(p.ink_muted))}")
         return out
-    return [f" {led} {ui.style(ui.mascot.label(), '1', fg_ansi(color))}"]
+    return [f"{led} {ui.style(ui.mascot.label(), '1', fg_ansi(color))}"]
 
 
 def _sidebar_attention(ui: TuiConsoleUI, entry: Any, context_frac: float) -> list[tuple[str, str, str]]:
@@ -1014,38 +1205,38 @@ def _sidebar_text(
     muted = fg_ansi(p.ink_muted)
     faint = fg_ansi(p.ink_faint)
     gold = fg_ansi(p.accent)
-    width = _SIDEBAR_CONTENT_WIDTH
+    width = _SIDEBAR_CONTENT_WIDTH - PANEL_INSET  # inside the box edges
 
-    body: list[str] = [""]
-    lines = body.append
+    body: list[str] = [""]  # level with the first message
 
-    lines(f" {brand_wordmark(ui)}  {ui.style('v' + __version__, faint)}")
-    lines("")
-    body.extend(_sidebar_status(ui))
-    lines("")
+    body.extend(box_lines(
+        _sidebar_status(ui), _SIDEBAR_CONTENT_WIDTH, border_hex=p.border_strong,
+        title=brand_wordmark(ui), right=ui.style("v" + __version__, muted),
+        use_color=ui.use_color, ascii_only=plain, palette=p, pad=_sidebar_is_tall(ui),
+    ))
+    body.extend(_panel_gap(ui))
 
     # ── Context ─────────────────────────────────────────────────────────
     entry = lookup_model(current_model)
     context_tokens = ui._context_tokens
     context_budget = ui._context_budget or (entry.context_window if entry else 0)
     context_frac = context_tokens / context_budget if context_budget else 0.0
-    lines(_sidebar_header(ui, "Context"))
     if context_budget:
         pct = min(100, int(context_frac * 100))
-        lines(f"   {_line_meter(ui, context_frac, width - 10)} {ui.style(f'{pct}%'.rjust(4), sec)}")
-        lines(
-            f"   {ui.style(_compact_count(context_tokens), ink)}"
-            f"{ui.style(f' of {_compact_count(context_budget)} tokens', faint)}"
-        )
+        rows = [
+            f"{_line_meter(ui, context_frac, width - 5)} {ui.style(f'{pct}%'.rjust(4), sec)}",
+            f"{ui.style(_compact_count(context_tokens), ink)}"
+            f"{ui.style(f' of {_compact_count(context_budget)} tokens', faint)}",
+        ]
     else:
-        lines(f"   {ui.style(_compact_count(context_tokens), ink)}{ui.style(' tokens', faint)}")
-    lines("")
+        rows = [f"{ui.style(_compact_count(context_tokens), ink)}{ui.style(' tokens', faint)}"]
+    body.extend(_sidebar_box(ui, "Context", rows))
 
     # ── Plan: the engine's phases while a turn runs ─────────────────────
     budget = ui._run_budget
     phase = str(budget.get("phase") or "") if budget and ui.mascot.state in activity.ACTIVE_STATES else ""
     if phase:
-        lines(_sidebar_header(ui, "Plan"))
+        rows = []
         current = _PLAN_PHASES.index(phase) if phase in _PLAN_PHASES else len(_PLAN_PHASES)
         for i, name in enumerate(_PLAN_PHASES):
             if i < current:
@@ -1057,39 +1248,45 @@ def _sidebar_text(
             else:
                 mark, style = ("o" if plain else "○"), faint
                 label = ui.style(name.title(), faint)
-            lines(f"   {ui.style(mark, style)} {label}")
-        lines("")
+            rows.append(f"{ui.style(mark, style)} {label}")
+        body.extend(_sidebar_box(ui, "Plan", rows))
 
     # ── Changes this session ────────────────────────────────────────────
-    lines(_sidebar_header(ui, "Changes"))
     changes = list(ui.session_changes.items())
     if changes:
+        rows = []
         marks = {"created": ("+", p.success), "deleted": ("-", p.danger)}
-        limit = max(3, min(10, (ui.terminal_rows() - 26) // 1))
+        limit = max(3, min(10, ui.terminal_rows() - 26))
         for path, action in changes[-limit:]:
             mark, color = marks.get(action, ("~", p.warning))
-            lines(f"   {ui.style(mark, '1', fg_ansi(color))} {ui.style(_shorten_path(path, width - 6), sec)}")
+            rows.append(f"{ui.style(mark, '1', fg_ansi(color))} {ui.style(_shorten_path(path, width - 2), sec)}")
         hidden = len(changes) - min(len(changes), limit)
         more = f"+{hidden} more · " if hidden else ""
-        lines(f"   {ui.style(more + '/diff to review', faint)}")
+        rows.append(ui.style(more + "/diff to review", faint))
     else:
-        lines(f"   {ui.style('No files changed yet', faint)}")
-    lines("")
+        rows = [ui.style("No files changed yet", faint)]
+    body.extend(_sidebar_box(ui, "Changes", rows))
 
     # ── Needs attention (only when something does) ──────────────────────
     notes = _sidebar_attention(ui, entry, context_frac)
     if notes:
-        lines(_sidebar_header(ui, "Attention"))
+        rows = []
         for color, message, command in notes[:3]:
-            lines(f"   {pixel_led(color, use_color=ui.use_color, ascii_only=plain)} {ui.style(_clip(message, width - 6), fg_ansi(color))}")
-            lines(f"     {ui.style(command, '1', gold)}")
-        lines("")
+            rows.append(ui.style(_clip(message, width), fg_ansi(color)))
+            rows.append(f"  {ui.style(command, '1', gold)}")
+        body.extend(_sidebar_box(ui, "Attention", rows, border=p.warning))
 
     # ── Where the rest lives ────────────────────────────────────────────
-    dot = ui.style(" · ", faint)
-    lines(f" {dot.join(ui.style(c, muted) for c in ('/status', '/model', '/session'))}")
-    lines(f" {ui.style('^K', '1', gold)} {ui.style('commands', faint)}  {ui.style('^B', '1', gold)} {ui.style('hide', faint)}")
-    lines("")
+    body.extend(_sidebar_box(ui, "Commands", [
+        f"{ui.style(command.ljust(10), sec)}{ui.style(purpose, faint)}"
+        for command, purpose in (
+            ("/status", "usage and health"),
+            ("/model", "switch model"),
+            ("/session", "session and folder"),
+            ("^K", "everything else"),
+            ("^B", "hide sidebar"),
+        )
+    ]))
     return ANSI("\n".join(body))
 
 
@@ -1178,97 +1375,42 @@ def _activity_lines(ui: TuiConsoleUI) -> list[str]:
     return ui.compose_activity_lines(ui._spinner_tick)
 
 
-def _status_left(
-    ui: TuiConsoleUI,
-    options: Any,
-    git_cache: Optional[GitStatusCache] = None,
-    *,
-    busy: bool = False,
-    approval_open: bool = False,
-    right_width: int = 44,
-) -> ANSI:
+def _workspace_line(
+    ui: TuiConsoleUI, options: Any, git_cache: Optional[GitStatusCache], width: int
+) -> str:
+    """Where Apsara is working: the folder, then the branch when it fits."""
     p = ui.palette
-    plain = ascii_required()
-    columns = ui.terminal_columns()
-    now = time.monotonic()
-
-    if approval_open:
-        led_hex = p.warning
-        state_part = ui.style("Awaiting approval", "1", fg_ansi(p.warning))
-        used = 4 + len("Awaiting approval")
-    elif busy and ui.mascot.state in activity.ACTIVE_STATES:
-        led_hex = _mascot_state_color(ui)
-        verb, _detail, _tool = _activity_state(ui)
-        started = getattr(ui, "_turn_started_at", None) or now
-        secs = f" {int(now - started)}s"
-        state_part = _shimmer_verb(ui, verb, led_hex, now) + ui.style(secs, fg_ansi(p.ink_faint))
-        used = 4 + len(verb) + len(secs)
-    elif busy:
-        led_hex = p.thinking
-        state_part = ui.style(ui.mascot.label(), "1", fg_ansi(p.thinking))
-        used = 4 + len(ui.mascot.label())
-    elif ui.mascot.state == "error":
-        led_hex = p.danger
-        state_part = ui.style("Error", "1", fg_ansi(p.danger))
-        used = 9
-    else:
-        led_hex = p.success
-        state_part = ui.style("Ready", "1", fg_ansi(p.ink_secondary))
-        used = 9
-    parts = [f"  {pixel_led(led_hex, use_color=ui.use_color, ascii_only=plain)} {state_part}"]
-
-    budget = columns - right_width - 4
     branch, dirty = git_cache.snapshot() if git_cache is not None else (None, 0)
-    if branch and columns >= 66:
-        branch_lbl = _shorten_path(branch, 18)
-        dirty_plain = f" +{dirty}" if dirty else ""
-        need = 3 + len("on ") + len(branch_lbl) + len(dirty_plain)
-        if used + need <= budget:
-            dirty_str = ui.style(dirty_plain, "1", fg_ansi(p.accent)) if dirty else ""
-            parts.append(
-                ui.style("on ", fg_ansi(p.ink_faint))
-                + ui.style(branch_lbl, fg_ansi(p.ink_secondary))
-                + dirty_str
-            )
-            used += need
-
-    remaining_for_path = budget - used - 3
-    if remaining_for_path >= 12:
-        ws_display = _display_workspace_path(Path(options.workspace_root))
-        parts.append(ui.style(_shorten_path(ws_display, width=min(32, remaining_for_path)), fg_ansi(p.ink_faint)))
-
-    return ANSI("   ".join(parts) + "  ")
+    git_part = ""
+    if branch:
+        git_part = ui.style("  " + _shorten_path(branch, 24), fg_ansi(p.ink_muted))
+        if dirty:
+            git_part += ui.style(f" +{dirty}", fg_ansi(p.accent))
+    path = _display_workspace_path(Path(options.workspace_root))
+    room = width - cell_width(git_part)
+    if room < min(len(path), 16):
+        git_part, room = "", width
+    return ui.style(_shorten_path(path, max(1, min(48, room))), fg_ansi(p.ink_faint)) + git_part
 
 
 def _status_right(ui: TuiConsoleUI, options: Any, current_model: str) -> ANSI:
+    """Context use (unless the sidebar already shows it) and session cost."""
     p = ui.palette
     entry = lookup_model(current_model)
     budget = ui._context_budget or (entry.context_window if entry else 0)
-    mode = turn_mode_word(options).upper()
-    mode_bg_hex = {"DRY-RUN": p.warning, "READ-ONLY": p.thinking}.get(mode, p.accent)
-    mode_pill = ui.style(f" {mode} ", "1", fg_ansi(p.accent_ink), bg_ansi(mode_bg_hex))
     cols = ui.terminal_columns()
-    gap = "   "
-
     parts: list[str] = []
-    if cols >= 110:
-        name = entry.display_name if entry else current_model.split("/")[-1]
-        parts.append(ui.style(_clip(name, 22), fg_ansi(p.ink_secondary)))
-    if cols >= 88 and budget:
-        frac = ui._context_tokens / budget
-        parts.append(
-            _line_meter(ui, frac, 8)
-            + ui.style(f" {min(100, int(frac * 100))}%", fg_ansi(p.ink_muted))
-            + ui.style(f" of {_compact_count(budget)}", fg_ansi(p.ink_faint))
-        )
-    if cols >= 64:
-        parts.append(ui.style(ui.session_cost_label(), fg_ansi(p.success)))
-    parts.append(mode_pill)
-    return ANSI(gap.join(parts) + "  ")
+    if budget and cols >= 60 and not ui.sidebar_is_rendered():
+        pct = min(100, int(ui._context_tokens / budget * 100))
+        color = p.ink_faint if pct < 70 else (p.warning if pct < 90 else p.danger)
+        parts.append(ui.style(f"{pct}% context", fg_ansi(color)))
+    if cols >= 50:
+        parts.append(ui.style(ui.session_cost_label(), fg_ansi(p.ink_faint)))
+    return ANSI(ui.style(" · ", fg_ansi(p.ink_faint)).join(parts))
 
 
 def _approval_content_lines(ui: TuiConsoleUI, approval: dict[str, Any]) -> list[str]:
-    """Body of the Desktop-aligned inline tool-permission card."""
+    """Body of the inline tool-permission box."""
     p = ui.palette
     action_label = str(approval.get("action") or "").strip()
     question = f"Allow Apsara to {action_label}?" if action_label else "Allow this action?"
@@ -1283,7 +1425,6 @@ def _approval_content_lines(ui: TuiConsoleUI, approval: dict[str, Any]) -> list[
     )
     if content:
         lines.append("")
-        rail = ui.style("▏" if not ascii_required() else "|", fg_ansi(p.border_strong))
         for raw in str(content).splitlines():
             if raw.startswith(("+++", "---")):
                 styled = ui.style(raw, fg_ansi(p.ink_faint))
@@ -1295,7 +1436,7 @@ def _approval_content_lines(ui: TuiConsoleUI, approval: dict[str, Any]) -> list[
                 styled = ui.style(raw, fg_ansi(p.diff_del_fg), bg_ansi(p.diff_del_bg))
             else:
                 styled = ui.style(raw, fg_ansi(p.ink_secondary))
-            lines.append(f"{rail} {styled}")
+            lines.append(styled)
     return lines
 
 
@@ -1309,8 +1450,8 @@ def _approval_footer(ui: TuiConsoleUI, approval: dict[str, Any]) -> ANSI:
     allow_always = approval.get("allow_always", not approval.get("is_trust"))
     has_full_diff = approval.get("full") and approval.get("full") != approval.get("preview")
     width = ui.content_width()
-    if width < 60:
-        available = max(8, width - 12)
+    if width < 72:
+        available = max(8, width - 14)
         if available < 20:
             hints = [
                 ui.style("↵", "1", fg_ansi(p.accent)) + " allow",
@@ -1353,7 +1494,12 @@ def _approval_footer(ui: TuiConsoleUI, approval: dict[str, Any]) -> ANSI:
     if has_full_diff:
         extras.append(ui.style("v", fg_ansi(p.ink_secondary)) + ui.dim(" preview" if approval.get("show_full") else " full diff"))
     extras.append(ui.dim("↑↓ scroll"))
-    return ANSI("  ".join(hints) + "    " + ui.dim(" · ").join(extras))
+    line = "  ".join(hints)
+    for i, extra in enumerate(extras):
+        candidate = line + ("  " if i == 0 else ui.dim(" · ")) + extra
+        if cell_width(candidate) <= width - 11:  # margins and box edges
+            line = candidate
+    return ANSI(line)
 
 
 def _restore_history(ui: TuiConsoleUI, history: list[dict[str, Any]]) -> None:
@@ -1455,17 +1601,19 @@ async def tui_loop(args: object, config: object) -> int:
 
     # ── Modal overlays: /models picker + Desktop-grade Ctrl+K Command Palette ──
     picker: dict[str, Any] = {
-        "active": False, "rows": [], "selectable": [],
-        "selected": 0, "future": None, "filter": "",
+        "active": False, "sections": [], "selected": 0,
+        "future": None, "filter": "", "full_rows": 0, "installed": None,
     }
     picker_active = Condition(lambda: picker["active"])
 
     palette_modal: dict[str, Any] = {
-        "active": False, "query": "", "selected": 0, "items": [],
+        "active": False, "query": "", "selected": 0, "items": [], "full_rows": 0,
     }
     palette_active = Condition(lambda: palette_modal["active"])
 
-    keyprompt: dict[str, Any] = {"mode": None, "future": None}
+    keyprompt: dict[str, Any] = {"mode": None, "future": None, "label": "", "keys": []}
+    queued: list[str] = []  # tasks typed while a turn runs
+    exit_armed = {"until": 0.0}  # Ctrl+C asks twice before quitting
     kp_key = Condition(lambda: keyprompt["mode"] == "key")
     kp_yesno = Condition(lambda: keyprompt["mode"] == "yesno")
     kp_any = Condition(lambda: keyprompt["mode"] is not None)
@@ -1485,7 +1633,7 @@ async def tui_loop(args: object, config: object) -> int:
     any_modal = picker_active | palette_active | approval_active
 
     subtitle, _ = banner_taglines(config)
-    topography_enabled = getattr(config.ui, "welcome_topography", None) is not False
+    topography_enabled = getattr(config.ui, "welcome_topography", None) is True
 
     session_started = (
         ("resumed · " if history else "new · ") + datetime.now().strftime("%m-%d %H:%M")
@@ -1533,41 +1681,28 @@ async def tui_loop(args: object, config: object) -> int:
         Window(width=_PANEL_GUTTER, char=" ", style="class:sidebar"),
     ], width=_SIDEBAR_TOTAL_WIDTH, style="class:sidebar")
 
-    # ── Bottom Status Strip (Zed / Desktop WorkspaceStatusBar) ────────────
+    # ── Status line: where on the left, how much on the right ─────────────
 
-    status_rule = Window(
-        height=1,
-        char="─",
-        style="class:statusbar-rule",
-    )
-    def _status_right_width() -> int:
-        from prompt_toolkit.formatted_text import fragment_list_to_text, to_formatted_text
-        return len(fragment_list_to_text(to_formatted_text(_status_right(ui, options, state["model"]))))
+    def _status_right_text() -> ANSI:
+        return _status_right(ui, options, state["model"])
 
-    status_content = VSplit([
-        Window(
-            content=FormattedTextControl(
-                lambda: _status_left(
-                    ui,
-                    options,
-                    git_cache,
-                    busy=state["busy"],
-                    approval_open=approval["active"],
-                    right_width=_status_right_width(),
-                )
+    def _status_left_text() -> ANSI:
+        right = fragment_list_width(to_formatted_text(_status_right_text()))
+        return ANSI(_workspace_line(ui, options, git_cache, max(8, ui.terminal_columns() - right - 12)))
+
+    def _line(left, right, style: str) -> VSplit:
+        """One row, inset to line up with the text inside the boxes."""
+        return VSplit([
+            Window(width=5, style=style),
+            Window(FormattedTextControl(left, focusable=False), height=1, style=style),
+            Window(
+                FormattedTextControl(right, focusable=False),
+                height=1, align=WindowAlign.RIGHT, dont_extend_width=True, style=style,
             ),
-            height=1,
-            style="class:statusbar",
-        ),
-        Window(
-            content=FormattedTextControl(lambda: _status_right(ui, options, state["model"])),
-            height=1,
-            align=WindowAlign.RIGHT,
-            dont_extend_width=True,
-            style="class:statusbar",
-        ),
-    ], height=1, style="class:statusbar")
-    status_bar = HSplit([status_rule, status_content], height=2, style="class:statusbar")
+            Window(width=5, style=style),
+        ], height=1, style=style)
+
+    status_bar = _line(_status_left_text, _status_right_text, "class:statusbar")
 
     # ── Input buffer with @file + /command autocomplete ───────────────────
 
@@ -1583,6 +1718,19 @@ async def tui_loop(args: object, config: object) -> int:
     )
 
     def _placeholder_text() -> str:
+        if keyprompt["mode"] == "key":
+            return f"Paste your {keyprompt['label']} (it stays hidden)"
+        if keyprompt["mode"] == "yesno":
+            return keyprompt["label"]
+        if time.monotonic() < exit_armed["until"]:
+            return "Press ctrl+c again to quit"
+        if state["busy"] and not state["welcome"]:
+            return "Type your next task while this one runs"
+        room = welcome_width().preferred if state["welcome"] else ui.content_width() - 5
+        if room < (60 if state["welcome"] else 67):
+            return "Describe a coding task…"
+        if state["welcome"] and not (options.dry_run or options.read_only):
+            return "Describe a coding task… or type 1-4 for a quick start"
         if options.dry_run:
             return "Describe a task to preview in dry-run mode…"
         if options.read_only:
@@ -1591,86 +1739,94 @@ async def tui_loop(args: object, config: object) -> int:
 
     _placeholder = _PlaceholderProcessor(_placeholder_text)
 
-    # ── Elevated Solid Composer Card (zero broken vertical dashes) ───────
+    # ── Composer: the prompt box, with mode and model on the line below ──
 
-    def _make_framed_composer(input_height, width=None):
+    def _composer_border() -> str:
+        if keyprompt["mode"] is not None:
+            return "class:box-attention"
+        return "class:box-busy" if state["busy"] else "class:box-ready"
+
+    def _composer_hints() -> list[tuple[str, str]]:
+        if keyprompt["mode"] is not None:
+            return keyprompt["keys"]
+        if state["busy"]:
+            return ([("enter", "queue")] if input_buffer.text else []) + [("ctrl+c", "stop")]
+        return [("enter", "send"), ("S-Tab", "mode"), ("^K", "commands")]
+
+    def _make_framed_composer(input_height, width=None, hints=None):
         control_window = Window(
             content=BufferControl(
                 buffer=input_buffer,
                 input_processors=[
                     ConditionalProcessor(PasswordProcessor(), kp_key),
-                    ConditionalProcessor(_placeholder, ~kp_any),
+                    _placeholder,
                 ],
             ),
             height=input_height,
             dont_extend_height=True,
+            wrap_lines=True,
             style="class:composer",
         )
-
-        def _accent_style() -> str:
-            return "class:composeraccent-busy" if state["busy"] else "class:composeraccent"
 
         def _panel_w() -> int:
             return width().preferred if callable(width) else max(16, ui.content_width() - 5)
 
-        def _composer_footer_left() -> ANSI:
-            return ANSI(build_mode_line(ui, options, state["model"]))
-
-        def _composer_footer_right() -> ANSI:
-            p = ui.palette
-            if state["busy"]:
-                return ANSI(ui.style(" esc stop ", "1", fg_ansi(p.accent_ink), bg_ansi(p.danger)))
-            if _panel_w() < 46:
-                return ANSI(ui.style(" Send ", "1", fg_ansi(p.accent_ink), bg_ansi(p.accent)))
-            return ANSI(ui.style("  Send  ", "1", fg_ansi(p.accent_ink), bg_ansi(p.accent)))
-
-        def _card_row(content, height) -> VSplit:
-            return VSplit([
-                Window(width=1, char="▌", style=_accent_style),
-                Window(width=2, char=" ", style="class:composer"),
-                content,
-                Window(width=2, char=" ", style="class:composer"),
-            ], height=height, style="class:composer")
-
         def _input_rows() -> Dimension:
-            text_width = max(1, _panel_w() - 5)
+            text_width = max(1, _panel_w() - 6)  # box edges, padding and the prompt mark
             preferred = control_window.preferred_height(text_width, 6).preferred
             max_allowed = max(1, ui.terminal_rows() - 10)
             clamped = max(1, min(preferred, max_allowed))
             return Dimension(min=1, preferred=clamped, max=clamped)
 
-        footer_row = VSplit([
+        def _prompt_mark() -> list[tuple[str, str]]:
+            return [(f"{_composer_border()} bold bg:{ui.palette.card}", ">" if ascii_required() else "❯")]
+
+        def _mode_left() -> ANSI:
+            return ANSI(clip_cells(build_mode_line(ui, options, state["model"]), _panel_w() - 4))
+
+        def _mode_right() -> ANSI:
+            if hints is None:
+                return ANSI("")
+            p = ui.palette
+            room = _panel_w() - 6 - cell_width(build_mode_line(ui, options, state["model"])) - 2
+            line = ""
+            for key, label in hints():
+                part = f"{ui.style(key, fg_ansi(p.ink_muted))} {ui.style(label, fg_ansi(p.ink_faint))}"
+                candidate = f"{line}{ui.style(' · ', fg_ansi(p.ink_faint))}{part}" if line else part
+                if cell_width(candidate) > room:
+                    break
+                line = candidate
+            return ANSI(line)
+
+        box = _framed(
+            VSplit([
+                Window(FormattedTextControl(_prompt_mark, focusable=False), width=2, style="class:composer"),
+                control_window,
+            ], height=_input_rows, style="class:composer"),
+            style="class:composer",
+            border=_composer_border,
+            plain=not ui.use_color,
+        )
+        mode_line = VSplit([
+            Window(width=3, style="class:surface"),
+            Window(FormattedTextControl(_mode_left, focusable=False), height=1, style="class:surface"),
             Window(
-                content=FormattedTextControl(_composer_footer_left, focusable=False),
-                height=1,
-                style="class:composer",
+                FormattedTextControl(_mode_right, focusable=False),
+                height=1, align=WindowAlign.RIGHT, dont_extend_width=True, style="class:surface",
             ),
-            Window(
-                content=FormattedTextControl(_composer_footer_right, focusable=False),
-                height=1,
-                align=WindowAlign.RIGHT,
-                dont_extend_width=True,
-                style="class:composer",
-            ),
-        ], height=1, style="class:composer")
+            Window(width=3, style="class:surface"),
+        ], height=1, style="class:surface")
+        return HSplit([box, mode_line], width=width, style="class:surface"), control_window, _input_rows
 
-        show_composer_pad = Condition(lambda: ui.terminal_rows() >= 14)
-        box = HSplit([
-            ConditionalContainer(_card_row(Window(char=" ", style="class:composer"), 1), filter=show_composer_pad),
-            _card_row(control_window, _input_rows),
-            ConditionalContainer(_card_row(Window(char=" ", style="class:composer"), 1), filter=show_composer_pad),
-            _card_row(footer_row, 1),
-            _card_row(Window(char=" ", style="class:composer"), 1),
-        ], width=width, style="class:composer")
-        return box, control_window
+    chat_box, chat_input_window, _ = _make_framed_composer(
+        Dimension(min=1, max=6), hints=_composer_hints
+    )
 
-    chat_box, chat_input_window = _make_framed_composer(Dimension(min=1, preferred=1, max=6))
-
-    # ── Inline Desktop-Aligned Approval Card ─────────────────────────────
+    # ── Inline approval box ──────────────────────────────────────────────
 
     approval_window = Window(
         content=FormattedTextControl(lambda: _approval_text(ui, approval), focusable=False),
-        height=lambda: Dimension(min=2, preferred=_approval_card_height().preferred - 4, max=_approval_card_height().max - 4),
+        height=lambda: Dimension(min=2, preferred=max(2, _approval_card_height().preferred - _approval_chrome()), max=max(2, _approval_card_height().max - _approval_chrome())),
         wrap_lines=True,
         always_hide_cursor=True,
         style="class:approval",
@@ -1681,34 +1837,40 @@ async def tui_loop(args: object, config: object) -> int:
         style="class:approval",
     )
 
-    def _approval_card_height() -> Dimension:
-        # Fit the diff when there is room; leave the transcript at least ~12 rows.
-        cap = max(6, min(24, ui.terminal_rows() - 18))
-        need = len(_approval_content_lines(ui, approval)) + 4
-        h = max(6, min(cap, need))
-        return Dimension(min=min(5, h), preferred=h, max=h)
+    approval_roomy = Condition(lambda: ui.use_color and ui.terminal_rows() >= 30)
 
-    approval_card = VSplit([
-        Window(width=1, char="▌", style="class:approvalaccent"),
-        Window(width=2, char=" ", style="class:approval"),
+    def _approval_chrome() -> int:
+        """Rows around the text: title, gap, buttons, closing row, blank rows."""
+        return 4 + (2 if approval_roomy() else 0)
+
+    def _approval_card_height() -> Dimension:
+        # Leave the transcript ~10 rows when there is room, but on a short
+        # terminal give the space to the diff: it is what the user is approving.
+        rows = ui.terminal_rows()
+        cap = max(6, min(24, max(rows - 16, min(14, rows - 8))))
+        inner = max(1, ui.content_width() - 11)
+        body = _approval_content_lines(ui, approval)
+        need = sum(max(1, -(-cell_width(line) // inner)) for line in body) + _approval_chrome()
+        h = max(6, min(cap, need))
+        return Dimension(min=h if rows >= 16 else min(5, h), preferred=h, max=h)
+
+    approval_card = _framed(
         HSplit([
-            ConditionalContainer(
-                Window(height=1, char=" ", style="class:approval"),
-                filter=Condition(lambda: ui.terminal_rows() >= 20),
-            ),
             approval_window,
             ConditionalContainer(
                 Window(height=1, char=" ", style="class:approval"),
                 filter=Condition(lambda: ui.terminal_rows() >= 18),
             ),
             approval_footer_window,
-            ConditionalContainer(
-                Window(height=1, char=" ", style="class:approval"),
-                filter=Condition(lambda: ui.terminal_rows() >= 20),
-            ),
         ], style="class:approval"),
-        Window(width=2, char=" ", style="class:approval"),
-    ], height=_approval_card_height, style="class:approval")
+        lambda: ANSI(ui.style("  Awaiting approval " if ui.use_color else " Awaiting approval ", "1", fg_ansi(ui.palette.warning))),
+        style="class:approval",
+        border=lambda: "class:box-attention",
+        plain=not ui.use_color,
+        gap_below=True,
+        pad_when=approval_roomy,
+        height=_approval_card_height,
+    )
 
     approval_inline = ConditionalContainer(
         content=VSplit([
@@ -1719,120 +1881,48 @@ async def tui_loop(args: object, config: object) -> int:
         filter=approval_active,
     )
 
-    # ── Top Session Header Bar (Desktop _TopWindowBar) ────────────────────
-
-    def _chat_top_pills() -> tuple[str, int]:
+    def _chat_note_text() -> ANSI:
+        """What the user can't otherwise see: a queued task, or output further down."""
         p = ui.palette
-        plain = ascii_required()
-        parts: list[str] = []
-        plain_len = 0
-        branch, dirty = git_cache.snapshot()
-        if branch and ui.content_width() >= 72:
-            b_lbl = _shorten_path(branch, 16)
-            d_part = f" +{dirty}" if dirty else ""
-            txt_plain = f"{b_lbl}{d_part}"
-            parts.append(
-                ui.style(b_lbl, fg_ansi(p.ink_muted))
-                + (ui.style(d_part, "1", fg_ansi(p.accent)) if dirty else "")
+        room = max(8, ui.content_width() - 8)
+        if queued:
+            more = f" (+{len(queued) - 1} more)" if len(queued) > 1 else ""
+            task = _clip(" ".join(queued[0].split()), max(8, room - 12 - len(more)))
+            return ANSI(f"{ui.style('Up next', '1', fg_ansi(p.accent))}  {ui.style(task + more, fg_ansi(p.ink_muted))}")
+        info = chat_window.render_info
+        below = 0 if follow["on"] or info is None else _chat_max_scroll() - chat_window.vertical_scroll
+        if below > 0:
+            arrow = "" if ascii_required() else "↓ "
+            lines = "line" if below == 1 else "lines"
+            return ANSI(
+                f"{ui.style(f'{arrow}{below} more {lines}', fg_ansi(p.ink_muted))}"
+                f"{ui.style('  pgdn', fg_ansi(p.ink_faint))}"
             )
-            plain_len += len(txt_plain)
-        if ui.content_width() >= 54:
-            ws_name = _shorten_path(Path(options.workspace_root).name or str(options.workspace_root), 18)
-            led = pixel_led(p.success, use_color=ui.use_color, ascii_only=plain)
-            parts.append(f"{led} {ui.style(ws_name, fg_ansi(p.ink_secondary))}")
-            plain_len += 2 + len(ws_name)
-        if not parts:
-            return "", 0
-        sep_plain = "   ·   "
-        sep_styled = ui.style("  ·  ", fg_ansi(p.border_strong))
-        plain_len += (len(parts) - 1) * 5 + 3
-        return sep_styled.join(parts) + "   ", plain_len
-
-    def _chat_top_left() -> ANSI:
-        from rich.text import Text
-
-        p = ui.palette
-        title = next(
-            (str(m.get("content", "")).split("\n")[0] for m in history if m.get("role") == "user"),
-            "New session",
-        )
-        _, right_len = _chat_top_pills()
-        max_w = max(8, ui.content_width() - right_len - 8)
-        heading = Text(title)
-        heading.truncate(max_w, overflow="ellipsis")
-        return ANSI(f"  {ui.style(heading.plain, '1', fg_ansi(p.ink))}")
-
-    def _chat_top_right() -> ANSI:
-        rendered, _ = _chat_top_pills()
-        return ANSI(rendered)
-
-    def _chat_top_divider() -> ANSI:
-        p = ui.palette
-        w = max(8, ui.content_width() - 5)
-        rule = pixel_divider(w, p, bg_hex=p.canvas, use_color=ui.use_color, ascii_only=ascii_required())
-        return ANSI(f"  {rule}")
-
-    def _composer_hints() -> ANSI:
-        p = ui.palette
-        if state["busy"]:
-            left = (
-                f"{pixel_led(p.thinking, use_color=ui.use_color, ascii_only=ascii_required())} "
-                f"{ui.style('working', '1', fg_ansi(p.thinking))} "
-                f"{ui.dim('· ctrl+c cancel')}"
-            )
-        else:
-            left = (
-                f"{ui.style('enter', '1', fg_ansi(p.accent))} {ui.dim('send')}   "
-                f"{ui.style('S-Tab', '1', fg_ansi(p.thinking))} {ui.dim('mode')}"
-            )
-            if ui.content_width() >= 66:
-                left += f"   {ui.style('@', '1', fg_ansi(p.thinking))}{ui.dim('file')}"
-
-        right_parts = [f"{ui.style('^K', '1', fg_ansi(p.accent))} {ui.dim('palette')}"]
-        if ui.content_width() >= 68:
-            right_parts.insert(0, f"{ui.style('^B', '1', fg_ansi(p.success))} {ui.dim('sidebar')}")
-        return ANSI(left + "   " + "   ".join(right_parts))
+        return ANSI("")
 
     def _transcript_container():
-        top_header = VSplit([
-            Window(FormattedTextControl(_chat_top_left, focusable=False), height=1, style="class:topbar"),
-            Window(
-                FormattedTextControl(_chat_top_right, focusable=False),
-                height=1,
-                align=WindowAlign.RIGHT,
-                dont_extend_width=True,
-                style="class:topbar",
-            ),
-        ], height=1, style="class:topbar")
-
         show_chat_pad = Condition(lambda: ui.terminal_rows() >= 18)
-        show_chat_hints = Condition(lambda: ui.terminal_rows() >= 16)
         conversation = HSplit([
-            ConditionalContainer(Window(height=1, char=" ", style="class:surface"), filter=show_chat_pad),
-            top_header,
-            ConditionalContainer(
-                Window(FormattedTextControl(_chat_top_divider, focusable=False), height=1, style="class:surface"),
-                filter=show_chat_hints,
-            ),
             chat_window,
-            approval_inline,
-            ConditionalContainer(Window(height=1, char=" ", style="class:surface"), filter=show_chat_pad),
-            VSplit([Window(width=2, style="class:surface"), chat_box, Window(width=3, style="class:surface")], style="class:surface"),
             ConditionalContainer(
-                VSplit([
-                    Window(width=2, style="class:surface"),
-                    Window(FormattedTextControl(_composer_hints, focusable=False), height=1, style="class:surface"),
-                    Window(width=3, style="class:surface"),
-                ], height=1, style="class:surface"),
-                filter=show_chat_hints,
+                Window(
+                    FormattedTextControl(_chat_note_text, focusable=False),
+                    height=1, align=WindowAlign.CENTER, style="class:surface",
+                ),
+                filter=show_chat_pad | Condition(lambda: bool(queued)),
             ),
-            ConditionalContainer(Window(height=1, char=" ", style="class:surface"), filter=show_chat_pad),
+            approval_inline,
+            VSplit([
+                Window(width=2, style="class:surface"),
+                chat_box,
+                Window(width=3, style="class:surface"),
+            ], style="class:surface"),
         ], style="class:surface")
 
         if sidebar_state["visible"] and ui.sidebar_is_rendered():
             return VSplit([
                 conversation,
-                Window(width=1, char="│", style="class:sep"),
+                Window(width=1, char=" ", style="class:surface"),
                 sidebar_shell,
             ], style="class:surface")
         return conversation
@@ -1842,17 +1932,20 @@ async def tui_loop(args: object, config: object) -> int:
         status_bar,
     ], style="class:surface")
 
-    # ── Full Desktop Fusion Welcome Layout ────────────────────────────────
+    # ── Welcome: one titled box with the scene, then the composer ─────────
     from apsara_cli import __version__
 
     def welcome_illustration() -> tuple[int, tuple[str, ...]]:
         width = _welcome_panel_width(ui.terminal_columns())
-        return welcome_art(ui, width, ui.terminal_rows(), angkor=True)
+        # Sized without the composer's height, which depends on this width. A
+        # prompt long enough to need the scene's rows simply takes them.
+        rows = ui.terminal_rows() - (2 if _has_welcome_notice() else 0)
+        return welcome_art(ui, width, rows, angkor=True)
 
     def welcome_width() -> Dimension:
         cols = max(1, ui.terminal_columns())
         illustration_width, _ = welcome_illustration()
-        width = illustration_width if illustration_width >= 56 else _welcome_panel_width(cols)
+        width = illustration_width if illustration_width >= 56 else min(86, _welcome_panel_width(cols))
         width = max(1, min(width, cols))
         return Dimension(min=min(12, width), preferred=width, max=width)
 
@@ -1863,10 +1956,8 @@ async def tui_loop(args: object, config: object) -> int:
         art_rows = len(welcome_illustration()[1])
         has_notice = _has_welcome_notice()
         notice_h = (2 if panel_w < 64 else 1) if has_notice else 0
-        # Base essentials: header(1) + composer(5 if rows>=14 else 3) + bar(2 if rows>=13 else 1)
-        composer_h = 5 if rows >= 14 else 3
-        bar_h = 2 if rows >= 13 else 1
-        used = 1 + composer_h + bar_h + notice_h
+        # Essentials: title(1) + composer edges and mode line(3) + status line(1)
+        used = 5 + welcome_input_rows().preferred + notice_h
 
         # Tiered optional rows allocated strictly within remaining vertical budget
         budget = max(0, rows - used)
@@ -1878,121 +1969,113 @@ async def tui_loop(args: object, config: object) -> int:
                 return True
             return False
 
-        show_art = take(art_rows, art_rows > 0)
-        show_rule = take(1, rows >= 13)
-        show_greeting = take(1, rows >= 14)
-        show_hints = take(1, rows >= 16)
-        show_art_gap = take(1, show_art and budget >= 2)
-        show_greeting_gap = take(1, show_greeting and budget >= 2)
-        show_hints_gap = take(1, show_hints and budget >= 2)
-
+        # The details panel closes the box. Without room for it a one-line
+        # greeting does; without that the title stands alone as plain text.
+        closing = 0 if ui.use_color else 1  # a line-drawn box has a bottom edge
+        show_details = take(_WELCOME_DETAILS + closing, panel_w >= 56)
+        show_box = show_details or take(1 + closing, rows >= 14)
+        show_art = take(art_rows, show_details and art_rows > 0)
         return {
             "art": show_art,
-            "art_gap": show_art_gap,
-            "rule": show_rule,
-            "greeting": show_greeting,
-            "greeting_gap": show_greeting_gap,
-            "hints": show_hints,
-            "hints_gap": show_hints_gap,
-            "bar_rule": rows >= 13,
+            "details": show_details,
+            "box": show_box,
+            "box_gap": take(1, show_box),
             "notice": has_notice,
         }
 
     show_illustration = Condition(lambda: _welcome_layout_flags()["art"])
 
-    welcome_box, welcome_input_window = _make_framed_composer(
-        Dimension(min=1, preferred=1, max=4), width=welcome_width
+    welcome_box, welcome_input_window, welcome_input_rows = _make_framed_composer(
+        Dimension(min=1, max=4), width=welcome_width,
+        hints=lambda: _composer_hints()[:2],
     )
     welcome_title = config.ui.welcome_title or "Apsara Agentic"
 
-    def _welcome_header_left() -> ANSI:
+    def _welcome_header_text() -> ANSI:
         p = ui.palette
-        if config.ui.welcome_title:
-            return ANSI(ui.style(welcome_title, "1", fg_ansi(p.accent)))
-        return ANSI(brand_wordmark(ui))
+        name = ui.style(welcome_title, "1", fg_ansi(p.accent)) if config.ui.welcome_title else brand_wordmark(ui)
+        flags = _welcome_layout_flags()
+        if not flags["box"]:
+            return ANSI(f"  {name}")
+        return ANSI(_welcome_card_lines()[0])
 
-    def _welcome_header_right() -> ANSI:
-        p = ui.palette
-        return ANSI(ui.style(p.name, fg_ansi(p.ink_faint)))
-
-    welcome_header = VSplit([
-        Window(FormattedTextControl(_welcome_header_left, focusable=False), height=1, style="class:surface"),
-        Window(
-            FormattedTextControl(_welcome_header_right, focusable=False),
-            height=1,
-            align=WindowAlign.RIGHT,
-            dont_extend_width=True,
-            style="class:surface",
-        ),
-    ], height=1, style="class:surface")
-
-    def _scene_rule_text() -> ANSI:
-        p = ui.palette
-        return ANSI(
-            pixel_divider(
-                welcome_width().preferred,
-                p,
-                bg_hex=p.canvas,
-                use_color=ui.use_color,
-                ascii_only=ascii_required(),
-            )
-        )
-
-    scene_rule = Window(
-        FormattedTextControl(_scene_rule_text, focusable=False),
-        height=1,
-        style="class:surface",
+    welcome_header = Window(
+        FormattedTextControl(_welcome_header_text, focusable=False), height=1, style="class:surface"
     )
 
     illustration_window = Window(
-        FormattedTextControl(lambda: ANSI("\n".join(welcome_illustration()[1])), focusable=False),
+        FormattedTextControl(lambda: _scene_fragments(welcome_illustration()[1]), focusable=False),
         height=lambda: len(welcome_illustration()[1]),
         align=WindowAlign.CENTER,
         style="class:surface",
     )
 
-    def _greeting_text() -> ANSI:
+    def _welcome_card_lines() -> list[str]:
+        """The welcome panel: its title row, then details or a one-line greeting."""
         p = ui.palette
-        greeting = time_of_day_greeting()
-        return ANSI(
-            f"{ui.style(greeting, '1', fg_ansi(p.ink))}  "
-            f"{ui.style('·', fg_ansi(p.border_strong))}  "
-            f"{ui.style(subtitle, fg_ansi(p.ink_muted))}"
+        name = ui.style(welcome_title, "1", fg_ansi(p.accent)) if config.ui.welcome_title else brand_wordmark(ui)
+        if _welcome_layout_flags()["details"]:
+            body = _welcome_details()
+        else:
+            body = [
+                f"{ui.style(time_of_day_greeting(), '1', fg_ansi(p.ink))}"
+                f"{ui.style(' · ' + subtitle, fg_ansi(p.ink_muted))}"
+            ]
+        return box_lines(
+            body, welcome_width().preferred, border_hex=p.border_strong,
+            title=f"{name} {ui.style('v' + __version__, fg_ansi(p.ink_muted))}",
+            right=ui.style(p.name, fg_ansi(p.ink_muted)),
+            use_color=ui.use_color, ascii_only=ascii_required(), palette=p,
+            pad=ui.terminal_rows() >= 34,
         )
 
-    greeting_window = Window(
-        FormattedTextControl(_greeting_text, focusable=False),
-        height=1,
-        align=WindowAlign.CENTER,
-        style="class:surface",
-    )
-
-    def _welcome_hints_text() -> ANSI:
+    def _welcome_details() -> list[str]:
+        """Workspace facts on the left, quick starters on the right."""
         p = ui.palette
-        w = welcome_width().preferred
-        other_theme = "light" if p.mode == "dark" else "dark"
-        items = [
-            ("S-Tab", "mode"),
-            ("/", "commands"),
-            ("@", "files"),
-            ("^K", "palette"),
-            ("/theme", other_theme),
-        ]
-        if w < 64:
-            items = [("S-Tab", "mode"), ("/", "commands"), ("^K", "palette"), ("/theme", other_theme)]
-        parts = [
-            f"{ui.style(k, '1', fg_ansi(p.ink_secondary))} {ui.style(lbl, fg_ansi(p.ink_faint))}"
-            for k, lbl in items
-        ]
-        sep = ui.style(" · ", fg_ansi(p.border_strong))
-        return ANSI(sep.join(parts))
+        left_w = welcome_width().preferred - PANEL_INSET - 24
+        branch, dirty = git_cache.snapshot()
+        entry = lookup_model(state["model"])
+        ready = entry is None or entry.tier == "local" or is_key_available(entry)
+        room = left_w - 11
+        name = entry.display_name if entry else state["model"].split("/")[-1]
+        key_state = (
+            ui.style("  ready", fg_ansi(p.success)) if ready else ui.style("  needs a key", fg_ansi(p.warning))
+        )
+        if cell_width(name) + cell_width(key_state) > room:
+            # Too narrow for both: a missing key matters more than the name,
+            # which the composer shows anyway.
+            name, key_state = (name, "") if ready else ("", key_state.replace("  ", "", 1))
+        greeting = ui.style(time_of_day_greeting(), "1", fg_ansi(p.ink))
+        tagline = ui.style(f" · {subtitle}", fg_ansi(p.ink_muted))
+        if cell_width(greeting) + cell_width(tagline) <= left_w - 2:
+            greeting += tagline
 
-    hints_window = Window(
-        FormattedTextControl(_welcome_hints_text, focusable=False),
-        height=1,
-        align=WindowAlign.CENTER,
-        style="class:surface",
-    )
+        def field(label: str, value: str) -> str:
+            return f"{ui.style(label.ljust(9), fg_ansi(p.ink_faint))}{value}"
+
+        if branch:
+            git = ui.style(_shorten_path(branch, room - 12), fg_ansi(p.ink_secondary))
+            changed = f"  {dirty} changed" if dirty else "  clean"
+            git += ui.style(changed, fg_ansi(p.accent if dirty else p.ink_faint))
+        else:
+            git = ui.style("not a git repository", fg_ansi(p.ink_faint))
+        folder = _shorten_path(_display_workspace_path(Path(options.workspace_root)), room)
+        left = [
+            greeting,
+            field("Folder", ui.style(folder, fg_ansi(p.ink_secondary))),
+            field("Branch", git),
+            field("Model", ui.style(_clip(name, max(1, room - cell_width(key_state))), fg_ansi(p.ink_secondary)) + key_state),
+        ]
+        right = [
+            f"{ui.style(number, '1', fg_ansi(p.accent))}  {ui.style(label, fg_ansi(p.ink_secondary))}"
+            for number, label, _prompt in _QUICK_STARTERS
+        ]
+        ellipsis = "." if ascii_required() else "…"
+        rows = []
+        for fact, starter in zip(left, right):
+            fact = clip_cells(fact, left_w - 2, ellipsis)
+            rows.append(f"{fact}{' ' * (left_w - cell_width(fact))}{starter}")
+        return rows
 
     def _welcome_notice_text() -> ANSI:
         p = ui.palette
@@ -2010,25 +2093,29 @@ async def tui_loop(args: object, config: object) -> int:
             return False
         return entry.tier == "paid" or (entry.tier != "local" and not is_key_available(entry))
 
-    welcome_panel = HSplit([
-        welcome_header,
-        ConditionalContainer(scene_rule, filter=Condition(lambda: _welcome_layout_flags()["rule"])),
+    def _gap(flag: str) -> ConditionalContainer:
+        return ConditionalContainer(
+            Window(height=1, char=" ", style="class:surface"),
+            filter=Condition(lambda: _welcome_layout_flags()[flag]),
+        )
+
+    welcome_card = HSplit([
         ConditionalContainer(illustration_window, filter=show_illustration),
         ConditionalContainer(
-            Window(height=1, char=" ", style="class:surface"),
-            filter=Condition(lambda: _welcome_layout_flags()["art_gap"]),
+            Window(
+                FormattedTextControl(lambda: ANSI("\n".join(_welcome_card_lines()[1:])), focusable=False),
+                height=lambda: len(_welcome_card_lines()) - 1,
+                style="class:surface",
+            ),
+            filter=Condition(lambda: _welcome_layout_flags()["box"]),
         ),
-        ConditionalContainer(greeting_window, filter=Condition(lambda: _welcome_layout_flags()["greeting"])),
-        ConditionalContainer(
-            Window(height=1, char=" ", style="class:surface"),
-            filter=Condition(lambda: _welcome_layout_flags()["greeting_gap"]),
-        ),
+    ])
+
+    welcome_panel = HSplit([
+        welcome_header,
+        welcome_card,
+        _gap("box_gap"),
         welcome_box,
-        ConditionalContainer(
-            Window(height=1, char=" ", style="class:surface"),
-            filter=Condition(lambda: _welcome_layout_flags()["hints_gap"]),
-        ),
-        ConditionalContainer(hints_window, filter=Condition(lambda: _welcome_layout_flags()["hints"])),
         ConditionalContainer(
             Window(
                 FormattedTextControl(_welcome_notice_text, focusable=False),
@@ -2060,21 +2147,14 @@ async def tui_loop(args: object, config: object) -> int:
         right_w = max(0, cols - panel_w - left_w)
         flags = _welcome_layout_flags()
         art_rows = len(welcome_illustration()[1]) if flags["art"] else 0
-        composer_h = 5 if rows >= 14 else 3
-        bar_h = 2 if flags["bar_rule"] else 1
         panel_h = (
-            1
-            + (1 if flags["rule"] else 0)
+            1  # title
+            + (len(_welcome_card_lines()) - 1 if flags["box"] else 0)
             + art_rows
-            + (1 if flags["art_gap"] else 0)
-            + (1 if flags["greeting"] else 0)
-            + (1 if flags["greeting_gap"] else 0)
-            + composer_h
-            + (1 if flags["hints_gap"] else 0)
-            + (1 if flags["hints"] else 0)
-            + (1 if flags["notice"] else 0)
+            + 3 + welcome_input_rows().preferred  # composer box and mode line
+            + sum(flags[k] for k in ("box_gap", "notice"))
         )
-        slack = max(0, rows - panel_h - bar_h)
+        slack = max(0, rows - panel_h - 1)
         top_h = max(0, slack // 2)
         return cols, rows, left_w, right_w, top_h, panel_h
 
@@ -2103,65 +2183,29 @@ async def tui_loop(args: object, config: object) -> int:
                 total_cols=cols, total_rows=rows, palette=ui.palette, phase=phase,
                 use_color=ui.use_color, enabled=enabled, sanctuary_rx=sx_r, sanctuary_ry=sy_r,
             )
-        bottom_y = min(rows - 2, top_h + panel_h)
-        bottom_h = max(1, rows - bottom_y - 2)
+        bottom_y = min(rows - 1, top_h + panel_h)
+        bottom_h = max(1, rows - bottom_y - 1)
         return topography_region_fragments(
             region_x=0, region_y=bottom_y, region_w=cols, region_h=bottom_h,
             total_cols=cols, total_rows=rows, palette=ui.palette, phase=phase,
             use_color=ui.use_color, enabled=enabled, sanctuary_rx=sx_r, sanctuary_ry=sy_r,
         )
 
-    workspace_label = _display_workspace_path(Path(options.workspace_root))
-    footer_label = config.ui.powered_by or f"v{__version__}"
-
-    def _welcome_bar_left() -> ANSI:
+    def _welcome_hints_text() -> ANSI:
         p = ui.palette
-        plain = ascii_required()
-        branch, dirty = git_cache.snapshot()
-        cols = ui.terminal_columns()
-        right_w = len(footer_label) + 10
-        branch_part = ""
-        branch_plain_len = 0
-        if branch and cols >= 68:
-            dirty_s = f" +{dirty}" if dirty else ""
-            b_short = _shorten_path(branch, 18 if cols >= 96 else 12)
-            branch_plain_len = 5 + 4 + len(b_short) + len(dirty_s)
-            branch_part = (
-                f"  {ui.style('│', fg_ansi(p.border))}  "
-                f"{ui.style('git:', fg_ansi(p.ink_faint))}"
-                f"{ui.style(b_short, fg_ansi(p.ink_secondary))}"
-                f"{ui.style(dirty_s, '1', fg_ansi(p.accent)) if dirty else ''}"
-            )
-        avail = max(8, cols - right_w - branch_plain_len - 8)
-        ws_s = _shorten_path(workspace_label, width=avail)
-        return ANSI(
-            f"  {pixel_led(p.success, use_color=ui.use_color, ascii_only=plain)} "
-            f"{ui.style(ws_s, fg_ansi(p.ink_muted))}{branch_part}"
-        )
+        other_theme = "light" if p.mode == "dark" else "dark"
+        items = [("/", "commands"), ("@", "files"), ("^K", "palette"), ("/theme", other_theme)]
+        return ANSI(ui.style(" · ", fg_ansi(p.ink_faint)).join(
+            f"{ui.style(key, fg_ansi(p.ink_secondary))} {ui.style(label, fg_ansi(p.ink_faint))}"
+            for key, label in items
+        ) + (ui.style(f"   {config.ui.powered_by}", fg_ansi(p.ink_faint)) if config.ui.powered_by else ""))
 
-    def _welcome_bar_right() -> ANSI:
-        p = ui.palette
-        return ANSI(
-            f"{keycap('^K', p, use_color=ui.use_color)}  "
-            f"{ui.style(footer_label + '  ', fg_ansi(p.ink_faint))}"
-        )
-
-    welcome_bar = HSplit([
-        ConditionalContainer(
-            Window(height=1, char="─", style="class:statusbar-rule"),
-            filter=Condition(lambda: _welcome_layout_flags()["bar_rule"]),
-        ),
-        VSplit([
-            Window(FormattedTextControl(_welcome_bar_left, focusable=False), height=1, style="class:statusbar"),
-            Window(
-                FormattedTextControl(_welcome_bar_right, focusable=False),
-                height=1,
-                align=WindowAlign.RIGHT,
-                dont_extend_width=True,
-                style="class:statusbar",
-            ),
-        ], height=1, style="class:statusbar"),
-    ], style="class:statusbar")
+    welcome_bar = Window(
+        FormattedTextControl(_welcome_hints_text, focusable=False),
+        height=1,
+        align=WindowAlign.CENTER,
+        style="class:statusbar",
+    )
 
     welcome_root = HSplit([
         Window(
@@ -2196,7 +2240,18 @@ async def tui_loop(args: object, config: object) -> int:
 
     # ── Chat-pane scrolling ──────────────────────────────────────────────
 
-    follow = {"on": True, "last_set": 0}
+    follow: dict[str, Any] = {"on": True, "last_set": 0, "pin": None}
+
+    def _show_panel(panel: Optional[_CommandPanel]) -> None:
+        """Start a long panel at its title instead of its last lines."""
+        if panel is None or ui.lines[-1] is not panel:
+            return
+        info = chat_window.render_info
+        # Before the chat has been drawn once, allow for the composer and status rows.
+        visible = info.window_height if info is not None else ui.terminal_rows() - 7
+        height = len(ui._command_panel_lines(panel, max(_MIN_CARD_PANEL_WIDTH, ui.content_width() - 3)))
+        if height > visible:
+            follow["pin"] = len(ui.rendered_lines()) - height
 
     def _chat_max_scroll() -> int:
         ri = chat_window.render_info
@@ -2206,6 +2261,10 @@ async def tui_loop(args: object, config: object) -> int:
 
     def _before_render(app_) -> None:
         if state["welcome"] or picker["active"] or palette_modal["active"]:
+            return
+        if follow["pin"] is not None:
+            chat_window.vertical_scroll = follow["pin"]
+            follow.update(on=False, pin=None)
             return
         max_scroll = _chat_max_scroll()
         cur = chat_window.vertical_scroll
@@ -2235,111 +2294,274 @@ async def tui_loop(args: object, config: object) -> int:
             chat_window.vertical_scroll = max_scroll
             app_.invalidate()
 
-    # ── Desktop-Grade /models Modal Picker ────────────────────────────────
+    # ── Searchable dialogs: the model picker and the command palette ──────
 
-    _PICKER_HINT = "type to filter  ·  ↑↓ move  ·  enter select  ·  esc close"
+    def _dialog_width(widest: int) -> int:
+        return max(20, min(widest, ui.terminal_columns() - 4))
 
-    def _picker_row(txt: str, model_id: Optional[str], highlighted: bool) -> str:
-        p = ui.palette
-        if model_id is None:
-            return f"  {txt}"
-        entry = lookup_model(model_id)
-        if entry is not None:
-            key_ok = is_key_available(entry) or entry.tier == "local"
-            context = format_context_window(entry.context_window)
-            is_cur = entry.model_id == state["model"]
-            led = pixel_led(
-                p.accent if is_cur else p.success if key_ok else p.ink_faint,
-                use_color=ui.use_color,
-                ascii_only=ascii_required(),
-            )
-            avail = ui.style("ready", fg_ansi(p.success)) if key_ok else ui.style("key needed", fg_ansi(p.danger))
-            name_style = ("1", fg_ansi(p.accent if highlighted else p.ink))
-            txt = (
-                f"{led} {ui.style(entry.display_name, *name_style)}  "
-                f"{ui.dim(entry.provider + ' · ' + entry.tier + ' · ' + context)}  {avail}"
-            )
-        if highlighted:
-            return f"  {ui.style('› ', '1', fg_ansi(p.accent))}{txt}"
-        return f"    {txt}"
+    def _make_dialog(
+        *, title: str, name: str, widest: int, active: Condition, note: Callable[[], str],
+        query: Callable[[], str], placeholder: str, count: Callable[[], str],
+        lines: Callable[[], tuple[list[str], int]], full_rows: Callable[[], int],
+        keys: list[tuple[str, str]], detail: Optional[Callable[[], list[str]]] = None,
+    ) -> tuple[ConditionalContainer, Window]:
+        """A dialog whose search field and help stay put while its list scrolls.
 
-    def _picker_text() -> ANSI:
-        p = ui.palette
-        query = picker.get("filter", "")
-        search = query + "▏" if query else "Search models…"
-        search_color = fg_ansi(p.ink if query else p.ink_faint)
-        rule_w = max(8, min(68, ui.terminal_columns() - 12))
-        rule = pixel_divider(rule_w, p, bg_hex=p.card, use_color=ui.use_color, ascii_only=ascii_required())
-        lines = [
-            f" {ui.style('>', '1', fg_ansi(p.accent))} {ui.style(search, search_color)}",
-            f" {rule}",
-            "",
-        ]
-        lines.extend(
-            _picker_row(txt, mid, i == picker["selected"])
-            for i, (txt, mid) in enumerate(picker["rows"])
-        )
-        return ANSI("\n".join(lines))
+        ``lines`` returns the list and the row to keep in view. ``full_rows`` is
+        the unfiltered length, so the dialog keeps its size while you type.
+        """
+        style = f"class:{name}"
+        roomy = Condition(lambda: ui.terminal_rows() >= 20)
+        airy = Condition(lambda: ui.use_color and ui.terminal_rows() >= 28)
 
-    def _picker_cursor_position() -> Point:
-        return Point(x=0, y=max(picker["selected"] + 3, 0))
+        def inner() -> int:
+            return _dialog_width(widest) - (PANEL_INSET if ui.use_color else 4)
 
-    picker_window = Window(
-        content=FormattedTextControl(
-            _picker_text,
-            focusable=False,
-            get_cursor_position=_picker_cursor_position,
-        ),
-        wrap_lines=False,
-        always_hide_cursor=True,
-        style="class:picker",
-    )
-    picker_footer = Window(
-        content=FormattedTextControl(lambda: ANSI(" " + ui.dim(_PICKER_HINT)), focusable=False),
-        height=1,
-        style="class:picker",
-    )
-    picker_header = Window(
-        content=FormattedTextControl(
-            lambda: ANSI(f" {ui.style('Select model', '1', fg_ansi(ui.palette.accent))}"),
-            focusable=False,
-        ),
-        height=1,
-        style="class:picker",
-    )
-    picker_dialog = ConditionalContainer(
-        content=VSplit([
-            Window(width=1, char="▌", style="class:modal-accent"),
-            Window(width=1, char=" ", style="class:picker"),
-            HSplit([
-                Window(height=1, char=" ", style="class:picker"),
-                picker_header,
-                picker_window,
-                Window(height=1, char=" ", style="class:picker"),
-                picker_footer,
-                Window(height=1, char=" ", style="class:picker"),
-            ], style="class:picker"),
-            Window(width=2, char=" ", style="class:picker"),
-        ], width=Dimension(min=1, preferred=70, max=76), style="class:picker"),
-        filter=picker_active,
-    )
-    picker_centered = ConditionalContainer(
-        content=HSplit([
-            Window(char=" ", style="class:overlay"),
-            VSplit(
-                [
-                    Window(char=" ", style="class:overlay"),
-                    picker_dialog,
-                    Window(char=" ", style="class:overlay"),
-                ],
-                height=Dimension(min=4, preferred=22, max=30),
+        def height() -> Dimension:
+            chrome = 4 + (3 if roomy() else 0) + (1 if airy() else 0) + (2 if detail and roomy() else 0)
+            rows = max(5, min(full_rows() + chrome, 32, ui.terminal_rows() - 2))
+            return Dimension(min=1, preferred=rows, max=rows)
+
+        def title_text() -> ANSI:
+            p = ui.palette
+            head = f"{'  ' if ui.use_color else ' '}{ui.style(title, '1', fg_ansi(p.accent))} "
+            if not ui.use_color:
+                return ANSI(head)
+            right = ui.style(note(), fg_ansi(p.ink_muted))
+            gap = inner() + 2 - cell_width(head) - cell_width(right)
+            return ANSI(f"{head}{' ' * gap}{right}" if gap > 0 else head)
+
+        def search_text() -> ANSI:
+            p = ui.palette
+            typed = query()
+            mark = ui.style(">" if ascii_required() else "❯", "1", fg_ansi(p.accent))
+            matches = ui.style(count(), fg_ansi(p.ink_muted)) if typed else ""
+            room = inner() - 5 - cell_width(matches)
+            if typed:
+                # Keep the end in view: that is where the typing happens.
+                while cell_width(typed) > room - 1:
+                    typed = typed[1:]
+                field = ui.style(typed, fg_ansi(p.ink)) + ui.style("_" if ascii_required() else "▏", fg_ansi(p.accent))
+            else:
+                field = ui.style(clip_cells(placeholder, room), fg_ansi(p.ink_faint))
+            return ANSI(f" {mark} {field}{' ' * max(1, inner() - 4 - cell_width(field) - cell_width(matches))}{matches}")
+
+        def keys_text() -> ANSI:
+            p = ui.palette
+            line = ""
+            for key, label in keys:
+                part = f"{ui.style(key, fg_ansi(p.ink_secondary))} {ui.style(label, fg_ansi(p.ink_faint))}"
+                candidate = f"{line}{ui.style(' · ', fg_ansi(p.ink_faint))}{part}" if line else part
+                if cell_width(candidate) > inner():
+                    break
+                line = candidate
+            return ANSI(line)
+
+        list_window = Window(
+            FormattedTextControl(
+                lambda: ANSI("\n".join(lines()[0])),
+                focusable=False,
+                get_cursor_position=lambda: Point(x=0, y=lines()[1]),
             ),
-            Window(char=" ", style="class:overlay"),
-        ]),
-        filter=picker_active,
+            wrap_lines=False,
+            always_hide_cursor=True,
+            # Two rows of context, so a section's heading shows with its first item.
+            scroll_offsets=ScrollOffsets(top=2, bottom=2),
+            style=style,
+        )
+
+        def overflows() -> bool:
+            info = list_window.render_info
+            return info is not None and info.content_height > info.window_height
+
+        list_window.right_margins = [ConditionalMargin(ScrollbarMargin(), Condition(overflows))]
+
+        def gap() -> ConditionalContainer:
+            return ConditionalContainer(Window(height=1, char=" ", style=style), filter=roomy)
+
+        body: list[Any] = [
+            Window(
+                FormattedTextControl(search_text, focusable=False), height=1,
+                style=lambda: "class:surface" if ui.use_color else style,
+            ),
+            gap(),
+            list_window,
+            gap(),
+        ]
+        if detail is not None:
+            body.append(ConditionalContainer(
+                Window(FormattedTextControl(lambda: ANSI("\n".join(detail())), focusable=False), height=2, style=style),
+                filter=roomy,
+            ))
+            body.append(gap())
+        body.append(Window(FormattedTextControl(keys_text, focusable=False), height=1, style=style))
+
+        dialog = _framed(
+            HSplit(body, style=style),
+            title_text,
+            style=style,
+            border=lambda: "class:box",
+            pad_when=airy,
+            plain=not ui.use_color,
+            width=lambda: Dimension.exact(_dialog_width(widest)),
+        )
+        centered = ConditionalContainer(
+            content=HSplit([
+                Window(char=" ", style="class:overlay"),
+                VSplit([
+                    Window(char=" ", style="class:overlay"),
+                    dialog,
+                    Window(char=" ", style="class:overlay"),
+                ], height=height),
+                Window(char=" ", style="class:overlay"),
+            ]),
+            filter=active,
+        )
+        return centered, list_window
+
+    # ── /models picker ───────────────────────────────────────────────────
+
+    _MODEL_DIALOG_WIDTH = 86
+
+    def _model_ready(entry) -> bool:
+        """Usable right now: its key is set, or Ollama has it installed."""
+        if not model_availability(entry)[0]:
+            return False
+        if entry.tier == "local":
+            return entry.model_id.lower() in (picker["installed"] or ())
+        return is_key_available(entry)
+
+    def _picker_sections(query: str) -> list[tuple[str, list[Any]]]:
+        """Models usable right now first, then the rest by level."""
+        words = query.lower().split()
+
+        def matches(entry) -> bool:
+            text = " ".join([
+                entry.model_id, entry.display_name, entry.provider, entry.tier, entry.level,
+                MODEL_LEVEL_LABELS[entry.level], *entry.aliases, "ready" if _model_ready(entry) else "",
+            ]).lower()
+            return all(word in text for word in words)
+
+        found = [entry for level in MODEL_LEVELS for entry in selectable_models() if entry.level == level and matches(entry)]
+        usable = [entry for entry in found if model_availability(entry)[0]]
+        ready = [entry for entry in usable if _model_ready(entry) or entry.model_id == state["model"]]
+        ready.sort(key=lambda entry: entry.model_id != state["model"])  # the current one leads
+        waiting = [entry for entry in usable if entry not in ready]
+        sections = [("Ready to use", ready)]
+        sections += [
+            (f"{MODEL_LEVEL_LABELS[level]} · needs an API key",
+             [entry for entry in waiting if entry.level == level and entry.tier != "local"])
+            for level in MODEL_LEVELS
+        ]
+        sections.append((
+            "Local · Ollama is not running" if picker["installed"] is None else "Local · not installed yet",
+            [entry for entry in waiting if entry.tier == "local"],
+        ))
+        sections.append(("No longer available", [entry for entry in found if entry not in usable]))
+        return [(label, entries) for label, entries in sections if entries]
+
+    def _picker_price(entry) -> str:
+        if entry.tier == "local":
+            return "local"
+        label = model_price_label(entry.model_id)
+        if entry.tier == "paid":
+            return label.split(" ")[0].replace("/", " / ") if label.startswith("$") else "paid"
+        # A free promotion that has expired is not shown as free.
+        return "may bill" if label.startswith("promo expired") else "free"
+
+    def _picker_row(entry, selected: bool, width: int) -> str:
+        p = ui.palette
+        current = entry.model_id == state["model"]
+        if current:
+            status = ui.style("current", "1", fg_ansi(p.accent))
+        elif not model_availability(entry)[0]:
+            status = ui.style("retired" if model_lifecycle(entry) == "retired" else "blocked", fg_ansi(p.ink_faint))
+        elif _model_ready(entry):
+            status = ui.style("ready", fg_ansi(p.success))
+        else:
+            status = ui.style("set up" if entry.tier == "local" else "add key", fg_ansi(p.ink_muted if selected else p.ink_faint))
+        quiet = fg_ansi(p.ink_secondary if selected else p.ink_muted)
+        # Drop the least useful columns first when the dialog is narrow.
+        columns = [(entry.provider, 10, 48), (format_context_window(entry.context_window), 5, 72), (_picker_price(entry), 13, 60)]
+        shown = [(text, size) for text, size, needs in columns if width >= needs]
+        name_w = width - 2 - 11 - sum(size + 2 for _, size in shown)
+        name = _clip(entry.display_name, name_w)
+        name_style = ("1", fg_ansi(p.accent if selected else p.ink)) if selected or current or _model_ready(entry) else (fg_ansi(p.ink_secondary),)
+        row = ui.style(name, *name_style) + " " * (name_w - cell_width(name))
+        for text, size in shown:
+            row += f"  {ui.style(_clip(text, size).ljust(size), quiet)}"
+        return _modal_row(ui, f"{row}  {status}", width, selected)
+
+    def _picker_lines() -> tuple[list[str], int]:
+        p = ui.palette
+        width = _dialog_width(_MODEL_DIALOG_WIDTH) - 7  # panel padding and the scrollbar
+        out: list[str] = []
+        cursor = index = 0
+        for label, entries in picker["sections"]:
+            if out:
+                out.append("")
+            out.append(ui.style(label, "1", fg_ansi(p.ink_muted)))
+            for entry in entries:
+                if index == picker["selected"]:
+                    cursor = len(out)
+                out.append(_picker_row(entry, index == picker["selected"], width))
+                index += 1
+        if not out:
+            out = [
+                ui.style("No models match.", fg_ansi(p.ink_secondary)),
+                ui.style("Try a provider such as openai or groq, or a word like free or local.", fg_ansi(p.ink_faint)),
+            ]
+        return out, cursor
+
+    def _picker_entries() -> list[Any]:
+        return [entry for _label, entries in picker["sections"] for entry in entries]
+
+    def _picker_detail() -> list[str]:
+        """What the highlighted model is, and what Enter will do."""
+        p = ui.palette
+        entries = _picker_entries()
+        if not entries:
+            return ["", ""]
+        entry = entries[picker["selected"]]
+        room = _dialog_width(_MODEL_DIALOG_WIDTH) - 6
+        available, health = model_availability(entry)
+        if not available:
+            action = ui.style(health, fg_ansi(p.warning))
+        elif entry.model_id == state["model"]:
+            action = ui.style("You are using this model", fg_ansi(p.accent))
+        elif _model_ready(entry):
+            action = ui.style("Enter switches to it", fg_ansi(p.success))
+        elif entry.tier == "local":
+            name = entry.model_id.partition("/")[2]
+            action = ui.style(
+                "Start Ollama to use it" if picker["installed"] is None else f"Install it with: ollama pull {name}",
+                fg_ansi(p.warning),
+            )
+        else:
+            action = ui.style(f"Enter asks for {entry.env_var}", fg_ansi(p.warning))
+        price = ui.style(f" · {model_price_label(entry.model_id)}", fg_ansi(p.ink_muted))
+        return [
+            clip_cells(ui.style(entry.notes, fg_ansi(p.ink_secondary)), room),
+            clip_cells(action + price, room),
+        ]
+
+    def _picker_note() -> str:
+        models = [entry for entry in selectable_models() if model_availability(entry)[0]]
+        return f"{sum(_model_ready(entry) for entry in models)} of {len(models)} ready"
+
+    picker_centered, picker_window = _make_dialog(
+        title="Select model", name="picker", widest=_MODEL_DIALOG_WIDTH, active=picker_active,
+        note=_picker_note,
+        query=lambda: picker["filter"],
+        placeholder="Search by name or provider, or try free, local, ready",
+        count=lambda: f"{len(_picker_entries())} found",
+        lines=_picker_lines,
+        full_rows=lambda: picker["full_rows"],
+        detail=_picker_detail,
+        keys=[("↑↓", "move"), ("enter", "select"), ("esc", "close"), ("pgup/pgdn", "jump")],
     )
 
-    # ── Desktop-Grade Ctrl+K Unified Command Palette ──────────────────────
+    # ── Ctrl+K command palette ──────────────────────
 
     def _palette_entries(query: str) -> list[dict[str, Any]]:
         p = ui.palette
@@ -2488,6 +2710,8 @@ async def tui_loop(args: object, config: object) -> int:
         palette_modal["query"] = ""
         palette_modal["selected"] = 0
         _refresh_palette_items()
+        palette_modal["full_rows"] = len(_palette_lines()[0])
+        palette_window.vertical_scroll = 0
         palette_modal["active"] = True
         ui._invalidate()
 
@@ -2543,114 +2767,40 @@ async def tui_loop(args: object, config: object) -> int:
                 follow["on"] = True
                 event.app.create_background_task(_handle_submission(payload))
 
-    def _palette_text() -> ANSI:
+    def _palette_lines() -> tuple[list[str], int]:
         p = ui.palette
-        query = palette_modal["query"]
-        search = query + "▏" if query else "Search actions, themes, modes, commands…"
-        search_color = fg_ansi(p.ink if query else p.ink_faint)
-        dialog_w = min(66, max(44, ui.terminal_columns() - 8))
-        inner_w = dialog_w - 4
-        rule = pixel_divider(inner_w - 2, p, bg_hex=p.card, use_color=ui.use_color, ascii_only=ascii_required())
-        lines = [
-            f" {ui.style('>', '1', fg_ansi(p.accent))} {ui.style(search, search_color)}",
-            f" {rule}",
-        ]
-        items = palette_modal["items"]
-        if not items:
-            lines.extend(["", f"   {ui.dim('No matching actions or commands.')}"])
-            return ANSI("\n".join(lines))
-
-        last_group = None
-        for idx, item in enumerate(items):
-            if item["group"] != last_group:
-                last_group = item["group"]
-                lines.append("")
-                lines.append(f"  {ui.style(last_group, '1', fg_ansi(p.ink_faint))}")
-            selected = idx == palette_modal["selected"]
-            shortcut = item["shortcut"]
-            kc_plain_w = len(shortcut) + 2
-            title_max = max(12, inner_w - kc_plain_w - 8)
-            title = item["title"] if len(item["title"]) <= title_max else item["title"][: title_max - 1] + "…"
-            # 4 leading spaces/cursor + title + gap + keycap + 2 trailing spaces == inner_w
-            gap = " " * max(2, inner_w - 4 - len(title) - kc_plain_w - 2)
-            kc = keycap(shortcut, p, use_color=ui.use_color)
+        width = _dialog_width(_PALETTE_WIDTH) - 7  # panel padding and the scrollbar
+        out: list[str] = []
+        cursor = 0
+        group = None
+        for index, item in enumerate(palette_modal["items"]):
+            if item["group"] != group:
+                group = item["group"]
+                if out:
+                    out.append("")
+                out.append(ui.style(group.capitalize(), "1", fg_ansi(p.ink_muted)))
+            selected = index == palette_modal["selected"]
             if selected:
-                lines.append(
-                    f"  {ui.style('› ', '1', fg_ansi(p.accent))}"
-                    f"{ui.style(title, '1', fg_ansi(p.accent))}{gap}{kc}"
-                )
-            else:
-                lines.append(f"    {ui.style(title, fg_ansi(p.ink_secondary))}{gap}{kc}")
-        return ANSI("\n".join(lines))
+                cursor = len(out)
+            shortcut = item["shortcut"]
+            title = _clip(item["title"], width - 5 - len(shortcut))
+            gap = " " * (width - 3 - cell_width(title) - len(shortcut))
+            name_style = ("1", fg_ansi(p.accent)) if selected else (fg_ansi(p.ink),)
+            keys = ui.style(shortcut, fg_ansi(p.ink_secondary if selected else p.ink_muted))
+            out.append(_modal_row(ui, f"{ui.style(title, *name_style)}{gap}{keys}", width, selected))
+        return out or [ui.style("No matching actions or commands.", fg_ansi(p.ink_secondary))], cursor
 
-    def _palette_cursor_position() -> Point:
-        # Account for header + group headers above selected item.
-        items = palette_modal["items"]
-        sel = palette_modal["selected"]
-        groups_seen = 0
-        last_g = None
-        for idx in range(min(sel + 1, len(items))):
-            if items[idx]["group"] != last_g:
-                last_g = items[idx]["group"]
-                groups_seen += 1
-        return Point(x=0, y=max(0, 2 + sel + groups_seen * 2))
+    _PALETTE_WIDTH = 74
 
-    palette_window = Window(
-        content=FormattedTextControl(
-            _palette_text,
-            focusable=False,
-            get_cursor_position=_palette_cursor_position,
-        ),
-        wrap_lines=False,
-        always_hide_cursor=True,
-        style="class:palette",
-    )
-    palette_footer = Window(
-        content=FormattedTextControl(
-            lambda: ANSI(" " + ui.dim("type to filter  ·  ↑↓ navigate  ·  enter run  ·  esc close")),
-            focusable=False,
-        ),
-        height=1,
-        style="class:palette",
-    )
-    palette_header = Window(
-        content=FormattedTextControl(
-            lambda: ANSI(f" {ui.style('Command Palette', '1', fg_ansi(ui.palette.accent))}"),
-            focusable=False,
-        ),
-        height=1,
-        style="class:palette",
-    )
-    palette_dialog = ConditionalContainer(
-        content=VSplit([
-            Window(width=1, char="▌", style="class:modal-accent"),
-            Window(width=1, char=" ", style="class:palette"),
-            HSplit([
-                Window(height=1, char=" ", style="class:palette"),
-                palette_header,
-                palette_window,
-                Window(height=1, char=" ", style="class:palette"),
-                palette_footer,
-                Window(height=1, char=" ", style="class:palette"),
-            ], style="class:palette"),
-            Window(width=2, char=" ", style="class:palette"),
-        ], width=Dimension(min=1, preferred=66, max=66), style="class:palette"),
-        filter=palette_active,
-    )
-    palette_centered = ConditionalContainer(
-        content=HSplit([
-            Window(char=" ", style="class:overlay"),
-            VSplit(
-                [
-                    Window(char=" ", style="class:overlay"),
-                    palette_dialog,
-                    Window(char=" ", style="class:overlay"),
-                ],
-                height=Dimension(min=4, preferred=22, max=28),
-            ),
-            Window(char=" ", style="class:overlay"),
-        ]),
-        filter=palette_active,
+    palette_centered, palette_window = _make_dialog(
+        title="Command palette", name="palette", widest=_PALETTE_WIDTH, active=palette_active,
+        note=lambda: "^K",
+        query=lambda: palette_modal["query"],
+        placeholder="Search actions and commands",
+        count=lambda: f"{len(palette_modal['items'])} found",
+        lines=_palette_lines,
+        full_rows=lambda: palette_modal["full_rows"],
+        keys=[("↑↓", "move"), ("enter", "run"), ("esc", "close"), ("pgup/pgdn", "jump")],
     )
 
     body = FloatContainer(
@@ -2660,7 +2810,7 @@ async def tui_loop(args: object, config: object) -> int:
             Float(
                 xcursor=True,
                 ycursor=True,
-                content=CompletionsMenu(max_height=14, scroll_offset=1, display_arrows=True),
+                content=CompletionsMenu(max_height=14, scroll_offset=1),
             ),
             Float(left=0, right=0, top=0, bottom=0, content=picker_centered),
             Float(left=0, right=0, top=0, bottom=0, content=palette_centered),
@@ -2673,40 +2823,23 @@ async def tui_loop(args: object, config: object) -> int:
         ui._invalidate()
 
     def _apply_picker_filter(query: str) -> bool:
-        _headers, rows, shown_any = build_model_rows(state["model"], query, ui)
+        """Search the models; the best match, or the current model, is selected."""
         picker["filter"] = query
-        if not shown_any:
-            picker["rows"] = [(ui.dim("No models match this search."), None)]
-            picker["selectable"] = []
-            picker["selected"] = 0
-            _render_picker()
-            return False
-
-        selectable = [i for i, (_, mid) in enumerate(rows) if mid is not None]
-        if not selectable:
-            picker.update(rows=rows, selectable=[], selected=0)
-            _render_picker()
-            return True
-        previous_id = None
-        if picker["rows"] and picker["selected"] < len(picker["rows"]):
-            previous_id = picker["rows"][picker["selected"]][1]
-        picker["rows"] = rows
-        picker["selectable"] = selectable
-        picker["selected"] = next(
-            (i for i in selectable if rows[i][1] in {previous_id, state["model"]}),
-            selectable[0],
+        picker["sections"] = _picker_sections(query)
+        entries = _picker_entries()
+        picker["selected"] = 0 if query else next(
+            (i for i, entry in enumerate(entries) if entry.model_id == state["model"]), 0
         )
         picker_window.vertical_scroll = 0
         _render_picker()
-        return True
+        return bool(entries)
 
-    def _picker_move(delta: int) -> None:
-        sel = picker["selectable"]
-        if not sel:
-            return
-        pos = sel.index(picker["selected"])
-        picker["selected"] = sel[(pos + delta) % len(sel)]
-        _render_picker()
+    def _picker_move(delta: int, *, wrap: bool = True) -> None:
+        count = len(_picker_entries())
+        if count:
+            target = picker["selected"] + delta
+            picker["selected"] = target % count if wrap else max(0, min(count - 1, target))
+            _render_picker()
 
     def _picker_resolve(model_id) -> None:
         fut = picker["future"]
@@ -2714,10 +2847,12 @@ async def tui_loop(args: object, config: object) -> int:
             fut.set_result(model_id)
 
     async def _run_model_picker(filt: str) -> None:
-        picker["rows"] = []
-        picker["selected"] = 0
-        await asyncio.to_thread(discover_ollama_models)
-        if not _apply_picker_filter(filt):
+        installed = await asyncio.to_thread(discover_ollama_models)
+        # None means Ollama did not answer, which is not the same as nothing installed.
+        picker["installed"] = None if installed is None else {entry.model_id.lower() for entry in installed}
+        _apply_picker_filter("")
+        picker["full_rows"] = len(_picker_lines()[0])
+        if filt and not _apply_picker_filter(filt):
             ui.warning(f"No models match '{filt}'. Try a provider like 'openai', 'groq', 'anthropic'.")
             return
 
@@ -2734,10 +2869,18 @@ async def tui_loop(args: object, config: object) -> int:
         input_buffer.reset()
         ui._invalidate()
         if chosen is None:
-            ui.info("No change — model selection cancelled.")
+            if not ui.lines:  # opened from the welcome screen: go back to it
+                state["welcome"] = True
+                app.layout.focus(welcome_input_window)
             return
+        await _switch_and_report("/models", chosen)
 
-        state["model"] = await _switch_model_tui(chosen)
+    async def _switch_and_report(command: str, name: str) -> None:
+        if ui.lines:
+            ui.lines.append("")
+        start = len(ui.lines)
+        state["model"] = await _switch_model_tui(name)
+        ui.collapse_command(command, start)
 
     # ── Inline API-key entry (native, in-pane) ───────────────────────────
 
@@ -2750,21 +2893,21 @@ async def tui_loop(args: object, config: object) -> int:
         p = ui.palette
         previous_activity = ui.mascot.state
         ui.set_mascot_state("waiting")
-        ui.lines.append("")
         ui.lines.append(
-            f"  {ui.style('?', '1', fg_ansi(p.accent))} Enter your "
-            f"{ui.style(env_var, '1', fg_ansi(p.accent))} "
-            f"{ui.dim('(hidden — Enter to skip)')}"
+            f"  {ui.style('?', '1', fg_ansi(p.accent))} Enter your {ui.style(env_var, '1', fg_ansi(p.accent))}"
         )
+        keyprompt.update(label=env_var, keys=[("enter", "continue"), ("esc", "skip")])
         input_buffer.reset()
         keyprompt["future"] = asyncio.get_event_loop().create_future()
         keyprompt["mode"] = "key"
+        ui.asking = "Waiting for your key"
         ui._invalidate()
         try:
             raw = await keyprompt["future"]
         finally:
             keyprompt["mode"] = None
             keyprompt["future"] = None
+            ui.asking = ""
             input_buffer.reset()
             ui.set_mascot_state(previous_activity)
         return raw.strip() or None
@@ -2773,19 +2916,28 @@ async def tui_loop(args: object, config: object) -> int:
         question: str, yes_label: str = "y  save", no_label: str = "n  session only"
     ) -> bool:
         p = ui.palette
-        ui.lines.append(
-            f"  {question}  "
-            f"{ui.badge(yes_label, fg_ansi(p.accent_ink), bg_ansi(p.accent))}  "
-            f"{ui.badge(no_label, fg_ansi(p.ink_secondary), bg_ansi(p.subtle_strong))}"
+        # "y  switch" -> the key and what it does, shown where the user is looking.
+        choices = [tuple(label.split(None, 1)) for label in (yes_label, no_label)]
+        ask = f"  {ui.style('?', '1', fg_ansi(p.accent))} {question}"
+        ui.lines.append(ask)
+        row = len(ui.lines) - 1
+        keyprompt.update(
+            label=f"{question} ({choices[0][0]} = {choices[0][1]}, {choices[1][0]} = {choices[1][1]})",
+            keys=choices,
         )
         keyprompt["future"] = asyncio.get_event_loop().create_future()
         keyprompt["mode"] = "yesno"
+        ui.asking = "Waiting for your answer"
         ui._invalidate()
         try:
-            return await keyprompt["future"]
+            answer = await keyprompt["future"]
         finally:
             keyprompt["mode"] = None
             keyprompt["future"] = None
+            ui.asking = ""
+        if row < len(ui.lines) and ui.lines[row] == ask:
+            ui.lines[row] = f"{ask}  {ui.style('Yes' if answer else 'No', '1', fg_ansi(p.ink_muted))}"
+        return answer
 
     async def _switch_model_tui(raw_name: str) -> str:
         from apsara_cli.engine.models import resolve_model_id
@@ -2921,7 +3073,14 @@ async def tui_loop(args: object, config: object) -> int:
             if turn_controller.cancel():
                 ui.warning("Cancelling the active turn…")
             return
-        event.app.exit()
+        if input_buffer.text:  # clear the draft first, like a shell
+            input_buffer.reset()
+            return
+        if time.monotonic() < exit_armed["until"]:
+            event.app.exit()
+            return
+        exit_armed["until"] = time.monotonic() + 2.0
+        event.app.invalidate()
 
     @kb.add("c-d", filter=~approval_active)
     def _eof(event) -> None:
@@ -3022,10 +3181,19 @@ async def tui_loop(args: object, config: object) -> int:
     def _picker_down(event) -> None:
         _picker_move(1)
 
+    @kb.add("pageup", filter=picker_active, eager=True)
+    def _picker_page_up(event) -> None:
+        _picker_move(-8, wrap=False)
+
+    @kb.add("pagedown", filter=picker_active, eager=True)
+    def _picker_page_down(event) -> None:
+        _picker_move(8, wrap=False)
+
     @kb.add("enter", filter=picker_active, eager=True)
     def _picker_accept(event) -> None:
-        if picker["selectable"]:
-            _picker_resolve(picker["rows"][picker["selected"]][1])
+        entries = _picker_entries()
+        if entries and model_availability(entries[picker["selected"]])[0]:
+            _picker_resolve(entries[picker["selected"]].model_id)
 
     @kb.add("escape", filter=picker_active, eager=True)
     @kb.add("c-c", filter=picker_active, eager=True)
@@ -3065,6 +3233,16 @@ async def tui_loop(args: object, config: object) -> int:
         if items:
             palette_modal["selected"] = (palette_modal["selected"] + 1) % len(items)
             ui._invalidate()
+
+    @kb.add("pageup", filter=palette_active, eager=True)
+    def _palette_page_up(event) -> None:
+        palette_modal["selected"] = max(0, palette_modal["selected"] - 8)
+        ui._invalidate()
+
+    @kb.add("pagedown", filter=palette_active, eager=True)
+    def _palette_page_down(event) -> None:
+        palette_modal["selected"] = max(0, min(len(palette_modal["items"]) - 1, palette_modal["selected"] + 8))
+        ui._invalidate()
 
     @kb.add("enter", filter=palette_active, eager=True)
     def _palette_accept(event) -> None:
@@ -3109,6 +3287,10 @@ async def tui_loop(args: object, config: object) -> int:
     @kb.add("enter", filter=kp_yesno, eager=True)
     def _kp_yes(event) -> None:
         _kp_resolve(True)
+
+    @kb.add(Keys.Any, filter=kp_yesno, eager=True)
+    def _kp_ignore(event) -> None:
+        """Only the offered keys answer; anything else would hide the question."""
 
     @kb.add("n", filter=kp_yesno, eager=True)
     @kb.add("N", filter=kp_yesno, eager=True)
@@ -3161,11 +3343,11 @@ async def tui_loop(args: object, config: object) -> int:
     # ── Submission handler ───────────────────────────────────────────────
 
     async def _handle_submission(text: str) -> None:
+        completed = False
         try:
-            ui.append_user_message(text)
-
             if text == "/models" or text.startswith("/models "):
                 await _run_model_picker(text[len("/models"):].strip().lower())
+                completed = True
                 return
 
             if text.startswith("/model "):
@@ -3173,18 +3355,34 @@ async def tui_loop(args: object, config: object) -> int:
                 if not raw_name:
                     ui.error("Usage: /model <model-id-or-alias>")
                     return
-                state["model"] = await _switch_model_tui(raw_name)
+                await _switch_and_report(text, raw_name)
+                completed = True
                 return
 
+            if text == "/clear":
+                ui.lines.clear()
+            unsaved = options.stateless and any(m.get("role") == "user" for m in history)
+            if text in {"/exit", "/quit"} and unsaved:
+                if await _prompt_yes_no("This conversation is not saved. Quit?", "y  quit", "n  stay"):
+                    app.exit()
+                completed = True
+                return
             if text.startswith("/"):
+                if ui.lines:
+                    ui.lines.append("")
+                start = len(ui.lines)
                 keep, new_model = handle_chat_command(
                     text, history, state["model"], options, config, ui
                 )
                 state["model"] = new_model
                 git_cache.invalidate()
+                _show_panel(ui.collapse_command(text, start))
+                completed = True
                 if not keep:
                     app.exit()
                 return
+
+            ui.append_user_message(text)
 
             if _model_needs_key(state["model"]):
                 state["model"] = await _switch_model_tui(state["model"])
@@ -3212,13 +3410,30 @@ async def tui_loop(args: object, config: object) -> int:
             save_if_needed(history, state["model"], options, ui)
             git_cache.invalidate()
             ui.mascot.finish_turn(ui._turn_outcome, getattr(ui, "last_run_state", "completed"))
+            completed = ui._turn_outcome not in {"blocked", "error", "cancelled", "failed"}
         except Exception as exc:
             ui.stop_spinner()
             ui.set_mascot_state("error")
             ui.error(f"Turn failed: {exc}")
         finally:
             state["busy"] = False
+            if queued and completed and app.is_running:
+                _start(queued.pop(0))
+            elif queued:
+                # The turn stopped early, so hand the queue back to be reviewed.
+                draft = [input_buffer.text] if input_buffer.text else []
+                input_buffer.text = "\n".join([*queued, *draft])
+                input_buffer.cursor_position = len(input_buffer.text)
+                queued.clear()
             ui._invalidate()
+
+    def _start(text: str) -> None:
+        state["busy"] = True
+        follow["on"] = True
+        if not text.startswith("/"):
+            ui.mascot.begin_turn()
+            ui._invalidate()
+        app.create_background_task(_handle_submission(text))
 
     @kb.add(
         "enter",
@@ -3256,7 +3471,7 @@ async def tui_loop(args: object, config: object) -> int:
         if not text:
             return
         if state["busy"]:
-            ui.warning("Apsara is still working. Wait for this turn to finish before sending another.")
+            queued.append(text)
             return
         # Allow /theme switching directly on the welcome screen without forcing chat transition!
         if state["welcome"] and (text == "/theme" or text.startswith("/theme ")):
@@ -3268,15 +3483,16 @@ async def tui_loop(args: object, config: object) -> int:
                     ui.set_theme_mode(choice, config_theme=getattr(config, "theme", None))
                 event.app.invalidate()
                 return
+        # A bare starter number fills in its prompt, ready to edit or send.
+        starter = next((prompt for number, _label, prompt in _QUICK_STARTERS if number == text), None)
+        if state["welcome"] and starter:
+            input_buffer.text = starter
+            input_buffer.cursor_position = len(starter)
+            return
         if state["welcome"]:
             state["welcome"] = False
             event.app.layout.focus(chat_input_window)
-        state["busy"] = True
-        follow["on"] = True
-        if not text.startswith("/"):
-            ui.mascot.begin_turn()
-            ui._invalidate()
-        event.app.create_background_task(_handle_submission(text))
+        _start(text)
 
     app = Application(
         layout=Layout(

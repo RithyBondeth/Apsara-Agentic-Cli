@@ -45,6 +45,7 @@ Apsara Agentic is a terminal coding agent. It reads and edits code in a workspac
 - **Verification engine.** Detects Pytest, npm scripts, Go tests, and Cargo tests, then requires a passing full check (plus an independent critic review for multi-file changes) before a turn counts as `completed_verified`.
 - **Opt-in command execution** with allowlist presets (`@verify`, `@read`, `@git`) and per-stage parsing of pipes and `&&` chains.
 - **MCP client** for stdio and streamable-HTTP servers, with approval prompts for tools that change external state.
+- **Project instructions.** Follows the `AGENTS.md` and `CLAUDE.md` at the workspace root, plus `.apsara/instructions.md`.
 - **Skills and context budgeting.** Built-in `debug`, `test`, and `review` skills, lazy tool discovery, and per-turn step, tool-call, and token budgets.
 - **Trust model.** Digest-based approval for repository-supplied plugins, MCP definitions, verification commands, and lifecycle hooks.
 - **Local sessions, usage, and pricing.** JSON sessions, provider-reported token accounting, directional list-price costs, and `/report` run exports.

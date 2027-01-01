@@ -5,6 +5,7 @@ from typing import Optional
 
 from apsara_cli.cli.options import resolve_value, resolve_workspace
 from apsara_cli.cli.session import get_sessions_dir, list_sessions
+from apsara_cli.engine.instructions import SHARED_FILES, load_instructions
 from apsara_cli.shared.ui import ConsoleUI, default_use_color
 
 DEFAULT_CONFIG_TEMPLATE = """# Apsara Project Configuration
@@ -73,9 +74,13 @@ async def init_workspace(args: argparse.Namespace, config: object) -> int:
     else:
         ui.info(f"Config already exists at {config_file.relative_to(workspace_root)}")
 
-    # Create instructions.md
+    # Create instructions.md, unless the project already has its own rules: the
+    # sample standards would override them.
     inst_file = apsara_dir / "instructions.md"
-    if not inst_file.exists():
+    existing = [item.name for item in load_instructions(workspace_root) if item.name in SHARED_FILES]
+    if existing and not inst_file.exists():
+        ui.info(f"Using project instructions from {' and '.join(existing)}")
+    elif not inst_file.exists():
         inst_file.write_text(DEFAULT_INSTRUCTIONS_TEMPLATE, encoding="utf-8")
         ui.success(f"Created {inst_file.relative_to(workspace_root)} (Edit this for team standards)")
 

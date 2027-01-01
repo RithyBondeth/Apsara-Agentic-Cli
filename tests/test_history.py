@@ -125,8 +125,8 @@ def test_budget_never_exceeds_the_window():
 
     for entry in MODELS:
         budget = input_token_budget(entry.model_id)
-        assert budget < entry.context_window, (
-            f"{entry.model_id}: budget {budget} >= window {entry.context_window}"
+        assert 0 < budget < entry.context_window, (
+            f"{entry.model_id}: budget {budget} outside (0, {entry.context_window})"
         )
 
 
